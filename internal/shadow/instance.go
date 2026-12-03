@@ -15,7 +15,7 @@ import (
 )
 
 var ErrUnknownDevice = errors.New("unknown device")
-var instance shadow.DeviceShadow // 本地设备影子
+var instance *deviceShadow // 本地设备影子
 var once = &sync.Once{}
 
 type deviceShadow struct {
@@ -23,7 +23,7 @@ type deviceShadow struct {
 	mutex   *sync.RWMutex
 }
 
-func Shadow() shadow.DeviceShadow {
+func Shadow() *deviceShadow {
 	once.Do(func() {
 		ds := &deviceShadow{
 			devices: make(map[string]*device),
@@ -178,17 +178,27 @@ func (d *deviceShadow) IsOnline(id string) (online bool, err error) {
 	return false, ErrUnknownDevice
 }
 
-func (d *deviceShadow) SetOnline(id string) (err error) {
+func (d *deviceShadow) SetOnline(id string) error {
+	return d.setOnline(id, false)
+}
+
+// SetOnlineForNewConnection begins a fresh offline-check window after a
+// connection binds, including when it replaces a device's still-online session.
+func (d *deviceShadow) SetOnlineForNewConnection(id string) error {
+	return d.setOnline(id, true)
+}
+
+func (d *deviceShadow) setOnline(id string, newConnection bool) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
-	if d.devices[id] != nil {
-		d.devices[id].setOnline(true)
-		d.handlerCallback(id, true)
-		return
+	dev := d.devices[id]
+	if dev == nil {
+		return ErrUnknownDevice
 	}
-
-	return ErrUnknownDevice
+	dev.updateOnlineState(true, newConnection)
+	d.handlerCallback(id, true)
+	return nil
 }
 
 func (d *deviceShadow) SetOffline(id string) (err error) {

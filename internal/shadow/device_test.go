@@ -44,6 +44,11 @@ func TestDevice(t *testing.T) {
 
 	t.Run("TestMaybeOffline", func(t *testing.T) {
 		dev.setOnline(true)
+		// Failures within a new connection's first minute must not cause
+		// immediate offline; simulate the existing elapsed-time condition.
+		dev.mutex.Lock()
+		dev.onlineSince = time.Now().Add(-61 * time.Second)
+		dev.mutex.Unlock()
 		dev.maybeOffline()
 		dev.maybeOffline()
 		dev.maybeOffline()

@@ -262,6 +262,17 @@ func testReverseRecoveryOldFailureDoesNotRetireReplacement(t *testing.T) {
 	server, peer := net.Pipe()
 	rc, old, oldConn, id := recoveryFixture(t, server)
 	defer peer.Close()
+	shadow := driverbox.Shadow()
+	if err := shadow.SetDevicePoint(id, "sample", 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := shadow.MayBeOffline(id); err != nil {
+		t.Fatal(err)
+	}
+	before, ok := shadow.GetDevice(id)
+	if !ok || !before.Online || before.DisconnectTimes != 1 {
+		t.Fatal("old session must still be online with a recorded failure", before)
+	}
 	readRequest := make(chan struct{})
 	go func() {
 		_, _ = io.ReadFull(peer, make([]byte, 12))
@@ -287,7 +298,10 @@ func testReverseRecoveryOldFailureDoesNotRetireReplacement(t *testing.T) {
 	}
 	rc.updateCollectStatus(id, old, false)
 	current, ok := rc.getSession(id)
-	state, _ := driverbox.Shadow().GetDevice(id)
+	state, _ := shadow.GetDevice(id)
+	if state.DisconnectTimes != 0 || !state.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatal("replacement must reset failures and retain the old sample timestamp", state)
+	}
 	if !ok || current == old || !state.Online || oldConn.closes.Load() != 1 || recoveryRead(rc, id) != nil {
 		t.Fatal("delayed old-session failure affected the replacement")
 	}

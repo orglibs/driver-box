@@ -16,6 +16,7 @@ import (
 
 	"github.com/orglibs/driver-box/v2/driverbox"
 	"github.com/orglibs/driver-box/v2/driverbox/plugin"
+	"github.com/orglibs/driver-box/v2/internal/shadow"
 	"github.com/orglibs/driver-box/v2/pkg/config"
 	"github.com/orglibs/driver-box/v2/pkg/crontab"
 	"go.uber.org/zap"
@@ -695,10 +696,7 @@ func (rc *reverseConnector) registerSession(deviceId string, session *reverseSes
 	rc.deviceSessions[deviceId] = session
 	rc.connDevices[session.conn] = deviceId
 
-	// 触发设备上线
-	if shadow := driverbox.Shadow(); shadow != nil {
-		_ = shadow.SetOnline(deviceId)
-	}
+	_ = shadow.Shadow().SetOnlineForNewConnection(deviceId)
 	rc.mutex.Unlock()
 
 	if old != nil {

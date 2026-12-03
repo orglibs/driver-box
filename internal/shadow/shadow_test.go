@@ -109,10 +109,21 @@ func TestShadow(t *testing.T) {
 		}
 	})
 
-	t.Run("TestSetOnlineChangeCallback", func(t *testing.T) {
-		shadow.SetOnlineChangeCallback(func(device string, online bool) {
-			t.Log("online change callback", device, online)
-		})
+	t.Run("TestOnlineStatusTransitions", func(t *testing.T) {
+		// Online/offline callbacks are delivered through export events now;
+		// SetOnlineChangeCallback is no longer part of DeviceShadow.
+		if err := shadow.SetOnline("device"); err != nil {
+			t.Fatal(err)
+		}
+		if online, err := shadow.IsOnline("device"); err != nil || !online {
+			t.Fatal("expected online after SetOnline", online, err)
+		}
+		if err := shadow.SetOffline("device"); err != nil {
+			t.Fatal(err)
+		}
+		if online, err := shadow.IsOnline("device"); err != nil || online {
+			t.Fatal("expected offline after SetOffline", online, err)
+		}
 	})
 
 	t.Run("TestSetWritePointValue", func(t *testing.T) {

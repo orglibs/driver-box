@@ -14,8 +14,9 @@ type device struct {
 	points          map[string]*shadow.DevicePoint // 设备点位列表
 	online          bool                           // 在线状态
 	ttl             time.Duration                  // 设备离线阈值，超过该时长没有收到数据视为离线
-	disconnectTimes int                            // 断开连接次数，60秒内超过3次判定离线
-	updatedAt       time.Time                      // 更新时间（用于设备离线判断）
+	disconnectTimes int                            // 连续采集失败次数，超过60秒且至少3次判定离线
+	updatedAt       time.Time                      // 最后一次真实采样时间
+	onlineSince     time.Time                      // 本次上线或新连接绑定时间
 	mutex           *sync.RWMutex                  // 锁
 }
 
@@ -154,15 +155,31 @@ func (d *device) getOnline() bool {
 // setOnline 设置设备在线状态
 // 返回值为 true 表示状态变化，false 表示状态未变化
 func (d *device) setOnline(online bool) bool {
+	return d.updateOnlineState(online, false)
+}
+
+func (d *device) updateOnlineState(online, newConnection bool) bool {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
-	if d.online == online {
-		return false
+	changed := d.online != online
+	if online && (changed || newConnection) {
+		// A new connection may precede its first sample. Give it a fresh
+		// offline-check baseline without making old point values fresh.
+		d.onlineSince = time.Now()
+		d.disconnectTimes = 0
 	}
-
 	d.online = online
-	return true
+	return changed
+}
+
+// offlineBaseline is called with mutex held. Repeated online notifications
+// must not extend this baseline and indefinitely mask missing samples.
+func (d *device) offlineBaseline() time.Time {
+	if d.onlineSince.After(d.updatedAt) {
+		return d.onlineSince
+	}
+	return d.updatedAt
 }
 
 // maybeOffline 设备可能离线
@@ -178,7 +195,7 @@ func (d *device) maybeOffline() bool {
 
 	// 离线阈值判断
 	d.disconnectTimes++
-	if time.Since(d.updatedAt).Seconds() > 60 && d.disconnectTimes >= 3 {
+	if time.Since(d.offlineBaseline()) > 60*time.Second && d.disconnectTimes >= 3 {
 		d.online = false
 		return true
 	}
@@ -197,7 +214,7 @@ func (d *device) refreshStatus() (old bool, new bool) {
 	}
 
 	// TTL 判定
-	if time.Since(d.updatedAt) > d.ttl {
+	if time.Since(d.offlineBaseline()) > d.ttl {
 		d.online = false
 		return true, false
 	}
