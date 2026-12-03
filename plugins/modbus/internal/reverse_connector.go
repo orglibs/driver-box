@@ -38,6 +38,10 @@ type reverseSession struct {
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
+
+	healthMu            sync.Mutex
+	lastResponseTime    time.Time
+	consecutiveTimeouts int
 }
 
 func (s *reverseSession) Close() error {
@@ -59,7 +63,9 @@ func (s *reverseSession) execute(slaveId uint8, functionCode uint8, payload []by
 		return nil, errors.New("modbus connection closed")
 	}
 
-	_ = s.conn.SetDeadline(time.Now().Add(s.timeout))
+	if err := s.conn.SetDeadline(time.Now().Add(s.timeout)); err != nil {
+		return nil, &reverseStreamError{fmt.Errorf("modbus set deadline error: %w", err)}
+	}
 
 	s.lastTxnId++
 	txnId := s.lastTxnId
@@ -74,14 +80,16 @@ func (s *reverseSession) execute(slaveId uint8, functionCode uint8, payload []by
 	reqFrame[7] = functionCode
 	copy(reqFrame[8:], payload)
 
-	if _, err := s.conn.Write(reqFrame); err != nil {
-		return nil, fmt.Errorf("modbus write error: %w", err)
+	if n, err := s.conn.Write(reqFrame); err != nil {
+		return nil, reverseTransportError("modbus write error", err, n > 0)
+	} else if n != len(reqFrame) {
+		return nil, &reverseStreamError{fmt.Errorf("modbus write error: %w", io.ErrShortWrite)}
 	}
 
 	// 读取 7 字节 MBAP 响应头
 	header := make([]byte, 7)
-	if _, err := io.ReadFull(s.conn, header); err != nil {
-		return nil, fmt.Errorf("modbus read header error: %w", err)
+	if n, err := io.ReadFull(s.conn, header); err != nil {
+		return nil, reverseTransportError("modbus read header error", err, n > 0)
 	}
 
 	respTxnId := binary.BigEndian.Uint16(header[0:2])
@@ -89,31 +97,30 @@ func (s *reverseSession) execute(slaveId uint8, functionCode uint8, payload []by
 	respLen := binary.BigEndian.Uint16(header[4:6])
 
 	if protoId != 0 {
-		return nil, fmt.Errorf("invalid modbus protocol id: %d", protoId)
+		return nil, reverseProtocolErrorf("invalid modbus protocol id: %d", protoId)
 	}
 	if respTxnId != txnId {
-		return nil, fmt.Errorf("modbus txnId mismatch: want %d, got %d", txnId, respTxnId)
+		return nil, reverseProtocolErrorf("modbus txnId mismatch: want %d, got %d", txnId, respTxnId)
 	}
 	if respLen < 2 {
-		return nil, fmt.Errorf("modbus invalid response length: %d", respLen)
+		return nil, reverseProtocolErrorf("modbus invalid response length: %d", respLen)
 	}
 
 	// 读取剩余 PDU 字节 (UnitId 已包含在 7 字节后，剩余长度为 respLen - 1)
 	pdu := make([]byte, respLen-1)
 	if _, err := io.ReadFull(s.conn, pdu); err != nil {
-		return nil, fmt.Errorf("modbus read pdu error: %w", err)
+		return nil, reverseTransportError("modbus read pdu error", err, true)
 	}
 
 	respFunc := pdu[0]
 	if respFunc == functionCode|0x80 {
-		exceptionCode := uint8(0)
-		if len(pdu) > 1 {
-			exceptionCode = pdu[1]
+		if len(pdu) != 2 {
+			return nil, reverseProtocolErrorf("modbus invalid exception response length: %d", len(pdu))
 		}
-		return nil, fmt.Errorf("modbus exception: 0x%02X", exceptionCode)
+		return nil, &reverseExceptionError{code: pdu[1]}
 	}
 	if respFunc != functionCode {
-		return nil, fmt.Errorf("modbus function code mismatch: want 0x%02X, got 0x%02X", functionCode, respFunc)
+		return nil, reverseProtocolErrorf("modbus function code mismatch: want 0x%02X, got 0x%02X", functionCode, respFunc)
 	}
 
 	return pdu[1:], nil
@@ -129,11 +136,11 @@ func (s *reverseSession) readRegisters(slaveId uint8, functionCode uint8, addres
 		return nil, err
 	}
 	if len(data) < 1 {
-		return nil, errors.New("modbus empty data")
+		return nil, reverseProtocolErrorf("modbus empty data")
 	}
 	byteCount := int(data[0])
 	if len(data) < 1+byteCount || byteCount != int(quantity*2) {
-		return nil, fmt.Errorf("modbus byteCount mismatch: want %d, got %d", quantity*2, byteCount)
+		return nil, reverseProtocolErrorf("modbus byteCount mismatch: want %d, got %d", quantity*2, byteCount)
 	}
 
 	res := make([]uint16, quantity)
@@ -153,11 +160,11 @@ func (s *reverseSession) readBits(slaveId uint8, functionCode uint8, address, qu
 		return nil, err
 	}
 	if len(data) < 1 {
-		return nil, errors.New("modbus empty data")
+		return nil, reverseProtocolErrorf("modbus empty data")
 	}
 	byteCount := int(data[0])
 	if len(data) < 1+byteCount {
-		return nil, fmt.Errorf("modbus bit data length error")
+		return nil, reverseProtocolErrorf("modbus bit data length error")
 	}
 
 	res := make([]uint16, quantity)
@@ -681,6 +688,10 @@ func (rc *reverseConnector) registerSession(deviceId string, session *reverseSes
 	}
 
 	session.deviceId = deviceId
+	session.healthMu.Lock()
+	session.lastResponseTime = time.Now()
+	session.consecutiveTimeouts = 0
+	session.healthMu.Unlock()
 	rc.deviceSessions[deviceId] = session
 	rc.connDevices[session.conn] = deviceId
 
@@ -696,31 +707,32 @@ func (rc *reverseConnector) registerSession(deviceId string, session *reverseSes
 	return true
 }
 
-func (rc *reverseConnector) removeSessionByConn(conn net.Conn) {
+func (rc *reverseConnector) retireSession(deviceID string, session *reverseSession, reason string, err error) {
 	rc.mutex.Lock()
-	deviceId, ok := rc.connDevices[conn]
-	if !ok {
+	// A delayed error from a replaced session or a shutdown cannot retire a session.
+	if rc.closed.Load() || rc.deviceSessions[deviceID] != session {
 		rc.mutex.Unlock()
 		return
 	}
-	delete(rc.connDevices, conn)
-
-	var removed *reverseSession
-	if current, exists := rc.deviceSessions[deviceId]; exists && current.conn == conn {
-		delete(rc.deviceSessions, deviceId)
-		removed = current
-		modbusLog().Warn("modbus reverse client disconnected, marking device offline",
-			zap.String("deviceId", deviceId),
-			zap.String("remoteAddr", conn.RemoteAddr().String()))
-		if shadow := driverbox.Shadow(); shadow != nil {
-			_ = shadow.SetOffline(deviceId)
-		}
+	delete(rc.deviceSessions, deviceID)
+	delete(rc.connDevices, session.conn)
+	if shadow := driverbox.Shadow(); shadow != nil {
+		_ = shadow.SetOffline(deviceID)
 	}
 	rc.mutex.Unlock()
 
-	if removed != nil {
-		_ = removed.Close()
+	var remoteAddr string
+	if session.conn != nil {
+		if addr := session.conn.RemoteAddr(); addr != nil {
+			remoteAddr = addr.String()
+		}
 	}
+	modbusLog().Warn("modbus reverse session unusable, closing",
+		zap.String("connectionKey", rc.config.ConnectionKey),
+		zap.String("deviceId", deviceID),
+		zap.String("remoteAddr", remoteAddr),
+		zap.String("reason", reason), zap.Error(err))
+	_ = session.Close()
 }
 
 func (rc *reverseConnector) getSession(deviceId string) (*reverseSession, bool) {
@@ -911,18 +923,13 @@ func (rc *reverseConnector) initCollectTask() (*crontab.Future, error) {
 						zap.Any("group", group),
 						zap.Error(err))
 					group.TimeOutCount++
-					if shadow := driverbox.Shadow(); shadow != nil {
-						_ = shadow.MayBeOffline(devId)
-					}
-					if isReverseConnectionClosed(err) {
-						rc.removeSessionByConn(session.conn)
+					rc.updateCollectStatus(devId, session, false)
+					if session.closed.Load() {
 						break
 					}
 				} else {
 					if group.TimeOutCount > 0 {
-						if shadow := driverbox.Shadow(); shadow != nil {
-							_ = shadow.SetOnline(devId)
-						}
+						rc.updateCollectStatus(devId, session, true)
 					}
 					group.TimeOutCount = 0
 				}
@@ -966,7 +973,7 @@ func (rc *reverseConnector) readOriginalRegister(deviceId string, unitID uint8, 
 	}
 
 	var values []uint16
-	err := rc.withInterval(deviceId, func() error {
+	err := rc.withSession(deviceId, session, func() error {
 		var err error
 		values, err = session.readRegisters(unitID, functionCode, address, quantity)
 		return err
@@ -981,7 +988,7 @@ func (rc *reverseConnector) sendReadCommand(session *reverseSession, deviceId st
 	}
 
 	var values []uint16
-	err := rc.withInterval(deviceId, func() error {
+	err := rc.withSession(deviceId, session, func() error {
 		var err error
 		switch strings.ToUpper(string(group.RegisterType)) {
 		case string(Coil):
@@ -1128,7 +1135,7 @@ func (rc *reverseConnector) Send(data interface{}) error {
 			}
 			state := rc.writeState(wv.DeviceId)
 			state.inFlight.Add(1)
-			err := rc.withInterval(wv.DeviceId, func() error {
+			err := rc.withSession(wv.DeviceId, session, func() error {
 				switch wv.RegisterType {
 				case Coil:
 					bools := uint16SliceToBool(wv.Value)

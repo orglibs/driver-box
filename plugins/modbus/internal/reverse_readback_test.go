@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -70,11 +72,15 @@ func TestReverseReadbackIOError(t *testing.T) {
 	_ = client.Close()
 	rc := &reverseConnector{config: &ConnectionConfig{}, deviceSessions: map[string]*reverseSession{
 		"A": {conn: server, timeout: time.Second},
-	}}
+	}, connDevices: map[net.Conn]string{server: "A"}}
+	session := rc.deviceSessions["A"]
 	group := &pointGroup{UnitID: 1, RegisterType: HoldingRegister, Quantity: 1}
 	err := rc.Send(command{Mode: plugin.ReadMode, Value: reverseReadRequest{deviceID: "A", groups: []*pointGroup{group}}})
-	if err == nil || !strings.Contains(err.Error(), "modbus write error") {
+	if !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("transport failure was hidden: %v", err)
+	}
+	if _, ok := rc.getSession("A"); ok || !session.closed.Load() {
+		t.Fatal("explicit readback retained a broken session")
 	}
 }
 
