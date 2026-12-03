@@ -492,6 +492,9 @@ func (rc *reverseConnector) handleIncomingConn(conn net.Conn) {
 		conn = secured
 	}
 
+	// Include identity probe traffic and log Modbus plaintext after TLS.
+	conn = wrapReverseProtocolLog(conn, rc.config)
+
 	timeout := time.Duration(rc.config.Timeout) * time.Millisecond
 	if rc.config.Identify != nil && rc.config.Identify.Timeout > 0 {
 		timeout = time.Duration(rc.config.Identify.Timeout) * time.Millisecond

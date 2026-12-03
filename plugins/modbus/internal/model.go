@@ -75,6 +75,8 @@ type ConnectionConfig struct {
 	ServerTLS     string          `json:"serverTls,omitempty"`  // 反向 TLS：服务端证书链和私钥的合并 PEM
 	ClientTLS     string          `json:"clientTls,omitempty"`  // 反向双向 TLS：验证设备客户端证书的可信 CA PEM
 
+	ProtocolLogEnabled bool `json:"protocolLogEnabled,omitempty"` // 连接级原始收发日志；反向连接直接读取
+
 	// Skip addresses of write-only points when batching reads; false preserves legacy batching.
 	SkipWriteOnlyInBatchRead bool `json:"skipWriteOnlyInBatchRead"`
 }

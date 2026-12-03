@@ -33,11 +33,16 @@ func (c *ConnectionConfig) UnmarshalJSON(data []byte) error {
 			return errors.New("serverTls and clientTls, when provided, must be non-empty PEM strings")
 		}
 	}
-	var parsed plain
+	var parsed struct {
+		plain
+		ProtocolLogEnabled json.RawMessage `json:"protocolLogEnabled"`
+	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return err
 	}
-	*c = ConnectionConfig(parsed)
+	// The flag was previously ignored. Treat legacy non-boolean values as off.
+	*c = ConnectionConfig(parsed.plain)
+	c.ProtocolLogEnabled = string(parsed.ProtocolLogEnabled) == "true"
 	return nil
 }
 
