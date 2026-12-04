@@ -34,6 +34,8 @@ type reverseSession struct {
 	conn      net.Conn
 	timeout   time.Duration
 	lastTxnId uint16
+	expired   []reverseExpiredRequest // guarded by mu; only fully sent, unanswered requests
+	lateLog   *reverseLateDiagnostics // shared by this device's replacement sessions
 	mu        sync.Mutex
 	createdAt time.Time
 	closed    atomic.Bool
@@ -70,6 +72,7 @@ func (s *reverseSession) execute(slaveId uint8, functionCode uint8, payload []by
 
 	s.lastTxnId++
 	txnId := s.lastTxnId
+	s.pruneExpiredRequests(txnId)
 
 	// MBAP Header (7 bytes): TransactionID(2) + ProtocolID(2, 0) + Length(2) + UnitID(1)
 	mbapLen := uint16(1 + 1 + len(payload))
@@ -87,44 +90,7 @@ func (s *reverseSession) execute(slaveId uint8, functionCode uint8, payload []by
 		return nil, &reverseStreamError{fmt.Errorf("modbus write error: %w", io.ErrShortWrite)}
 	}
 
-	// 读取 7 字节 MBAP 响应头
-	header := make([]byte, 7)
-	if n, err := io.ReadFull(s.conn, header); err != nil {
-		return nil, reverseTransportError("modbus read header error", err, n > 0)
-	}
-
-	respTxnId := binary.BigEndian.Uint16(header[0:2])
-	protoId := binary.BigEndian.Uint16(header[2:4])
-	respLen := binary.BigEndian.Uint16(header[4:6])
-
-	if protoId != 0 {
-		return nil, reverseProtocolErrorf("invalid modbus protocol id: %d", protoId)
-	}
-	if respTxnId != txnId {
-		return nil, reverseProtocolErrorf("modbus txnId mismatch: want %d, got %d", txnId, respTxnId)
-	}
-	if respLen < 2 {
-		return nil, reverseProtocolErrorf("modbus invalid response length: %d", respLen)
-	}
-
-	// 读取剩余 PDU 字节 (UnitId 已包含在 7 字节后，剩余长度为 respLen - 1)
-	pdu := make([]byte, respLen-1)
-	if _, err := io.ReadFull(s.conn, pdu); err != nil {
-		return nil, reverseTransportError("modbus read pdu error", err, true)
-	}
-
-	respFunc := pdu[0]
-	if respFunc == functionCode|0x80 {
-		if len(pdu) != 2 {
-			return nil, reverseProtocolErrorf("modbus invalid exception response length: %d", len(pdu))
-		}
-		return nil, &reverseExceptionError{code: pdu[1]}
-	}
-	if respFunc != functionCode {
-		return nil, reverseProtocolErrorf("modbus function code mismatch: want 0x%02X, got 0x%02X", functionCode, respFunc)
-	}
-
-	return pdu[1:], nil
+	return s.awaitResponse(txnId, slaveId, functionCode, payload)
 }
 
 func (s *reverseSession) readRegisters(slaveId uint8, functionCode uint8, address, quantity uint16) ([]uint16, error) {
@@ -257,6 +223,8 @@ type reverseConnector struct {
 	pendingConns   map[net.Conn]struct{}
 	// connDevices 反向索引：net.Conn -> deviceId
 	connDevices map[net.Conn]string
+	// Warning limits belong to a device, not to a TCP connection lifetime.
+	lateLogs map[string]*reverseLateDiagnostics // guarded by mutex
 
 	// devicePointGroups 每个设备拥有的点位组列表
 	devicePointGroups map[string][]*pointGroup
@@ -689,6 +657,13 @@ func (rc *reverseConnector) registerSession(deviceId string, session *reverseSes
 	}
 
 	session.deviceId = deviceId
+	if rc.lateLogs == nil {
+		rc.lateLogs = make(map[string]*reverseLateDiagnostics)
+	}
+	if rc.lateLogs[deviceId] == nil {
+		rc.lateLogs[deviceId] = &reverseLateDiagnostics{connectionKey: rc.config.ConnectionKey, deviceID: deviceId}
+	}
+	session.lateLog = rc.lateLogs[deviceId]
 	session.healthMu.Lock()
 	session.lastResponseTime = time.Now()
 	session.consecutiveTimeouts = 0
@@ -869,6 +844,7 @@ func (rc *reverseConnector) initCollectTask() (*crontab.Future, error) {
 		if rc.closed.Load() {
 			return
 		}
+		defer func() { rc.flushLateResponseWarnings(time.Now()) }()
 		rc.mutex.RLock()
 		devIds := make([]string, 0, len(rc.devicePointGroups))
 		for id := range rc.devicePointGroups {
