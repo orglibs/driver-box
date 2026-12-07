@@ -6,6 +6,11 @@ import (
 	"math"
 	"reflect"
 	"testing"
+
+	"github.com/orglibs/driver-box/v2/driverbox"
+	"github.com/orglibs/driver-box/v2/driverbox/plugin"
+	"github.com/orglibs/driver-box/v2/internal/testutil/exporttest"
+	"github.com/simonvetter/modbus"
 )
 
 func TestParseUint16Value(t *testing.T) {
@@ -323,86 +328,119 @@ func encodeHoldingRegisterHelper(rawType string, valueStr string, byteSwap, word
 		if err != nil {
 			return nil, fmt.Errorf("convert value %v to uint32 error: %v", valueStr, err)
 		}
-		out := make([]byte, 4)
-		if byteSwap {
-			binary.LittleEndian.PutUint32(out, v)
-		} else {
-			binary.BigEndian.PutUint32(out, v)
-		}
-		if wordSwap {
-			out[0], out[1], out[2], out[3] = out[2], out[3], out[0], out[1]
-		}
-		return []uint16{
-			binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-			binary.BigEndian.Uint16([]byte{out[0], out[1]}),
-		}, nil
+		return encodeNumeric32Registers(v, byteSwap, wordSwap), nil
 
 	case ValueTypeInt32:
 		v, err := parseInt32Value(valueStr)
 		if err != nil {
 			return nil, fmt.Errorf("convert value %v to int32 error: %v", valueStr, err)
 		}
-		out := make([]byte, 4)
-		if byteSwap {
-			binary.LittleEndian.PutUint32(out, uint32(v))
-		} else {
-			binary.BigEndian.PutUint32(out, uint32(v))
-		}
-		if wordSwap {
-			out[0], out[1], out[2], out[3] = out[2], out[3], out[0], out[1]
-		}
-		return []uint16{
-			binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-			binary.BigEndian.Uint16([]byte{out[0], out[1]}),
-		}, nil
+		return encodeNumeric32Registers(uint32(v), byteSwap, wordSwap), nil
 
 	case ValueTypeUint64:
 		v, err := parseUint64Value(valueStr)
 		if err != nil {
 			return nil, fmt.Errorf("convert value %v to uint64 error: %v", valueStr, err)
 		}
-		out := make([]byte, 8)
-		if byteSwap {
-			binary.LittleEndian.PutUint64(out, v)
-		} else {
-			binary.BigEndian.PutUint64(out, v)
-		}
-		if wordSwap {
-			out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7] =
-				out[2], out[3], out[0], out[1], out[6], out[7], out[4], out[5]
-		}
-		return []uint16{
-			binary.BigEndian.Uint16([]byte{out[6], out[7]}),
-			binary.BigEndian.Uint16([]byte{out[4], out[5]}),
-			binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-			binary.BigEndian.Uint16([]byte{out[0], out[1]}),
-		}, nil
+		return encodeNumeric64Registers(v, byteSwap, wordSwap), nil
 
 	case ValueTypeInt64:
 		v, err := parseInt64Value(valueStr)
 		if err != nil {
 			return nil, fmt.Errorf("convert value %v to int64 error: %v", valueStr, err)
 		}
-		out := make([]byte, 8)
-		if byteSwap {
-			binary.LittleEndian.PutUint64(out, uint64(v))
-		} else {
-			binary.BigEndian.PutUint64(out, uint64(v))
-		}
-		if wordSwap {
-			out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7] =
-				out[2], out[3], out[0], out[1], out[6], out[7], out[4], out[5]
-		}
-		return []uint16{
-			binary.BigEndian.Uint16([]byte{out[6], out[7]}),
-			binary.BigEndian.Uint16([]byte{out[4], out[5]}),
-			binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-			binary.BigEndian.Uint16([]byte{out[0], out[1]}),
-		}, nil
+		return encodeNumeric64Registers(uint64(v), byteSwap, wordSwap), nil
 
 	default:
 		return nil, fmt.Errorf("unsupported: %s", rawType)
 	}
+}
+
+func TestModbusNumericWriteOrder(t *testing.T) {
+	const bitPattern32 uint32 = 0x12345678
+	bitPattern64 := uint64(0x923456789abcdef0)
+	exporttest.Run(t, ProtocolName, &Plugin{}, func(_ *exporttest.Recorder) {
+		dev, _ := driverbox.CoreCache().GetDevice("A")
+		dev.Properties = map[string]string{"unitID": "1"}
+		if err := driverbox.CoreCache().AddOrUpdateDevice(dev); err != nil {
+			t.Fatal(err)
+		}
+		point, _ := driverbox.CoreCache().GetPointByDevice("A", "U")
+		point["primaryTable"], point["startAddress"], point["readWrite"] = "HOLDING_REGISTER", "100d", "RW"
+		for _, numeric := range []struct {
+			rawType string
+			value   any
+			wide    bool
+		}{
+			{ValueTypeUint32, bitPattern32, false},
+			{ValueTypeInt32, int32(bitPattern32), false},
+			{ValueTypeFloat32, math.Float32frombits(bitPattern32), false},
+			{ValueTypeUint64, bitPattern64, true},
+			{ValueTypeInt64, int64(bitPattern64), true},
+			{ValueTypeFloat64, math.Float64frombits(bitPattern64), true},
+		} {
+			for _, layout := range []struct {
+				name               string
+				byteSwap, wordSwap bool
+				want32, want64     []uint16
+			}{
+				{"word-swap", false, true, []uint16{0x1234, 0x5678}, []uint16{0x9abc, 0xdef0, 0x9234, 0x5678}},
+				{"default", false, false, []uint16{0x5678, 0x1234}, []uint16{0xdef0, 0x9abc, 0x5678, 0x9234}},
+				{"byte-swap", true, false, []uint16{0x7856, 0x3412}, []uint16{0xf0de, 0xbc9a, 0x7856, 0x3492}},
+				{"both-swaps", true, true, []uint16{0x3412, 0x7856}, []uint16{0xbc9a, 0xf0de, 0x3492, 0x7856}},
+			} {
+				t.Run(numeric.rawType+"/"+layout.name, func(t *testing.T) {
+					point["rawType"], point["byteSwap"], point["wordSwap"] = numeric.rawType, layout.byteSwap, layout.wordSwap
+					input := plugin.PointData{PointName: "U", Value: numeric.value}
+					want := layout.want32
+					if numeric.wide {
+						want = layout.want64
+					}
+					forward, err := (&connector{}).getWriteValue("A", input, nil)
+					if err != nil || !reflect.DeepEqual(forward.Value, want) {
+						t.Fatalf("forward registers = %04x, want %04x, error = %v", forward.Value, want, err)
+					}
+					reverse := &reverseConnector{config: &ConnectionConfig{BatchWriteLen: 4}}
+					encoded, err := reverse.Encode("A", plugin.WriteMode, input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					writes := encoded.(command).Value.([]*writeValue)
+					if len(writes) != 1 || !reflect.DeepEqual(writes[0].Value, want) {
+						t.Fatalf("reverse writes = %+v, want one write with registers %04x", writes, want)
+					}
+				})
+			}
+		}
+	})
+}
+
+type int64ReadTestClient struct{ reuseTestClient }
+
+func (*int64ReadTestClient) ReadRegisters(uint16, uint16, modbus.RegType) ([]uint16, error) {
+	return []uint16{0xdef0, 0x9abc, 0x5678, 0x9234}, nil
+}
+
+func TestModbusForwardInt64Read(t *testing.T) {
+	exporttest.Run(t, ProtocolName, &Plugin{}, func(_ *exporttest.Recorder) {
+		point, _ := driverbox.CoreCache().GetPointByDevice("A", "U")
+		point["rawType"], point["valueType"] = ValueTypeInt64, "int"
+		point["primaryTable"], point["startAddress"] = "HOLDING_REGISTER", "100d"
+		ext, err := convToPointExtend(point)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ext.DeviceId = "A"
+		group := &pointGroup{UnitID: 1, Address: ext.Address, Quantity: ext.Quantity, RegisterType: HoldingRegister, Points: []*Point{ext}}
+		forward := &connector{client: &int64ReadTestClient{}, config: &ConnectionConfig{}}
+		if err := forward.sendReadCommand(group); err != nil {
+			t.Fatal(err)
+		}
+		pattern := uint64(0x923456789abcdef0)
+		if got, err := driverbox.Shadow().GetDevicePoint("A", "U"); err != nil || got != int64(pattern) {
+			t.Fatalf("forward Int64 = %v, want %d, error = %v", got, int64(pattern), err)
+		}
+	})
 }
 
 func TestHoldingRegisterEncoding(t *testing.T) {

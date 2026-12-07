@@ -1,5 +1,10 @@
 # 发布记录
 
+## v2.2.9
+
+- 修复 Modbus 32/64 位数值点（`Uint32`/`Int32`/`Float32`/`Uint64`/`Int64`/`Float64`）在 `byteSwap=true` 时写入错误反转字序的问题，统一通过 `encodeNumeric32Registers` 与 `encodeNumeric64Registers` 仅对每个 16 位寄存器做字节交换，使正反向写入端序与读取完全对齐。
+- 修复正向 Modbus 读取 `Int64` 点位时被错误截断为 `int32` 的问题。
+
 ## v2.2.8
 
 - 反向 Modbus TCP 在原有请求截止时间内丢弃已记录且通过校验的完整迟到响应，继续等待当前事务。当前响应沿用原有校验，超时记录在事务号复用前淘汰。首次丢弃按设备记录 WARN，后续至少间隔 30 秒汇总。实现边界与验证见[反向连接迟到响应处理](docs/modbus-reverse-late-responses.md)。

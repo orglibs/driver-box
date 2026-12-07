@@ -395,7 +395,7 @@ func (c *connector) sendReadCommand(group *pointGroup) error {
 					case strings.ToUpper(ValueTypeUint64):
 						value = val
 					case strings.ToUpper(ValueTypeInt64):
-						value = int32(val)
+						value = int64(val)
 					case strings.ToUpper(ValueTypeFloat64):
 						value = math.Float64frombits(val)
 					}

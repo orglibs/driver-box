@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -283,117 +284,37 @@ func (c *connector) getWriteValueWithReader(deviceId string, pointData plugin.Po
 			if err != nil {
 				return writeValue{}, fmt.Errorf("convert value %v to uint32 error: %v", value, err)
 			}
-			out := make([]byte, 4)
-			if ext.ByteSwap {
-				binary.LittleEndian.PutUint32(out, v)
-			} else {
-				binary.BigEndian.PutUint32(out, v)
-			}
-			if ext.WordSwap {
-				out[0], out[1], out[2], out[3] =
-					out[2], out[3], out[0], out[1]
-			}
-			values = []uint16{binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-				binary.BigEndian.Uint16([]byte{out[0], out[1]})}
+			values = encodeNumeric32Registers(v, ext.ByteSwap, ext.WordSwap)
 		case strings.ToUpper(ValueTypeInt32):
 			v, err := parseInt32Value(valueStr)
 			if err != nil {
 				return writeValue{}, fmt.Errorf("convert value %v to int32 error: %v", value, err)
 			}
-			out := make([]byte, 4)
-			if ext.ByteSwap {
-				binary.LittleEndian.PutUint32(out, uint32(v))
-			} else {
-				binary.BigEndian.PutUint32(out, uint32(v))
-			}
-			if ext.WordSwap {
-				out[0], out[1], out[2], out[3] =
-					out[2], out[3], out[0], out[1]
-			}
-			values = []uint16{binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-				binary.BigEndian.Uint16([]byte{out[0], out[1]})}
+			values = encodeNumeric32Registers(uint32(v), ext.ByteSwap, ext.WordSwap)
 		case strings.ToUpper(ValueTypeFloat32):
 			v, err := strconv.ParseFloat(valueStr, 32)
 			if err != nil {
 				return writeValue{}, fmt.Errorf("convert value %v to float32 error: %v", value, err)
 			}
-			v32 := float32(v)
-			bits := math.Float32bits(v32)
-			out := make([]byte, 4)
-			if ext.ByteSwap {
-				binary.LittleEndian.PutUint32(out, bits)
-			} else {
-				binary.BigEndian.PutUint32(out, bits)
-			}
-			if ext.WordSwap {
-				out[0], out[1], out[2], out[3] =
-					out[2], out[3], out[0], out[1]
-			}
-			values = []uint16{binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-				binary.BigEndian.Uint16([]byte{out[0], out[1]})}
+			values = encodeNumeric32Registers(math.Float32bits(float32(v)), ext.ByteSwap, ext.WordSwap)
 		case strings.ToUpper(ValueTypeUint64):
 			v, err := parseUint64Value(valueStr)
 			if err != nil {
 				return writeValue{}, fmt.Errorf("convert value %v to uint64 error: %v", value, err)
 			}
-			out := make([]byte, 8)
-			if ext.ByteSwap {
-				binary.LittleEndian.PutUint64(out, v)
-			} else {
-				binary.BigEndian.PutUint64(out, v)
-			}
-			if ext.WordSwap {
-				out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7] =
-					out[2], out[3], out[0], out[1], out[6], out[7], out[4], out[5]
-			}
-			values = []uint16{
-				binary.BigEndian.Uint16([]byte{out[6], out[7]}),
-				binary.BigEndian.Uint16([]byte{out[4], out[5]}),
-				binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-				binary.BigEndian.Uint16([]byte{out[0], out[1]}),
-			}
+			values = encodeNumeric64Registers(v, ext.ByteSwap, ext.WordSwap)
 		case strings.ToUpper(ValueTypeInt64):
 			v, err := parseInt64Value(valueStr)
 			if err != nil {
 				return writeValue{}, fmt.Errorf("convert value %v to int64 error: %v", value, err)
 			}
-			out := make([]byte, 8)
-			if ext.ByteSwap {
-				binary.LittleEndian.PutUint64(out, uint64(v))
-			} else {
-				binary.BigEndian.PutUint64(out, uint64(v))
-			}
-			if ext.WordSwap {
-				out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7] =
-					out[2], out[3], out[0], out[1], out[6], out[7], out[4], out[5]
-			}
-			values = []uint16{
-				binary.BigEndian.Uint16([]byte{out[6], out[7]}),
-				binary.BigEndian.Uint16([]byte{out[4], out[5]}),
-				binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-				binary.BigEndian.Uint16([]byte{out[0], out[1]}),
-			}
+			values = encodeNumeric64Registers(uint64(v), ext.ByteSwap, ext.WordSwap)
 		case strings.ToUpper(ValueTypeFloat64):
 			v, err := strconv.ParseFloat(valueStr, 64)
 			if err != nil {
 				return writeValue{}, fmt.Errorf("convert value %v to float64 error: %v", value, err)
 			}
-			out := make([]byte, 8)
-			if ext.ByteSwap {
-				binary.LittleEndian.PutUint64(out, math.Float64bits(v))
-			} else {
-				binary.BigEndian.PutUint64(out, math.Float64bits(v))
-			}
-			if ext.WordSwap {
-				out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7] =
-					out[2], out[3], out[0], out[1], out[6], out[7], out[4], out[5]
-			}
-			values = []uint16{
-				binary.BigEndian.Uint16([]byte{out[6], out[7]}),
-				binary.BigEndian.Uint16([]byte{out[4], out[5]}),
-				binary.BigEndian.Uint16([]byte{out[2], out[3]}),
-				binary.BigEndian.Uint16([]byte{out[0], out[1]}),
-			}
+			values = encodeNumeric64Registers(math.Float64bits(v), ext.ByteSwap, ext.WordSwap)
 		case strings.ToUpper(ValueTypeString):
 			values, err = encodeModbusString(valueStr, ext.Quantity, ext.ByteSwap, ext.WordSwap)
 			if err != nil {
@@ -413,6 +334,25 @@ func (c *connector) getWriteValueWithReader(deviceId string, pointData plugin.Po
 		Value:        values,
 		MultiWrite:   ext.MultiWrite,
 	}, nil
+}
+
+// Numeric reads reverse register order by default, so writes send the low word first.
+func encodeNumeric32Registers(value uint32, byteSwap, wordSwap bool) []uint16 {
+	high, low := uint16(value>>16), uint16(value)
+	if byteSwap {
+		high, low = bits.ReverseBytes16(high), bits.ReverseBytes16(low)
+	}
+	if wordSwap {
+		return []uint16{high, low}
+	}
+	return []uint16{low, high}
+}
+
+// The low 32-bit half comes first. WordSwap applies within each half.
+func encodeNumeric64Registers(value uint64, byteSwap, wordSwap bool) []uint16 {
+	low := encodeNumeric32Registers(uint32(value), byteSwap, wordSwap)
+	high := encodeNumeric32Registers(uint32(value>>32), byteSwap, wordSwap)
+	return []uint16{low[0], low[1], high[0], high[1]}
 }
 
 // parseUint16Value 解析 uint16 值，支持浮点字符串四舍五入（容错毛刺如 "101.99999999999999"）。
