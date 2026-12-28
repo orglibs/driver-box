@@ -1,10 +1,10 @@
 package dlt645
 
 import (
-	"os"
+	"log"
 	"sync/atomic"
 
-	"log"
+	projectlog "github.com/orglibs/driver-box/v2/internal/logger"
 )
 
 // 内部调试实现
@@ -19,7 +19,7 @@ type logger struct {
 // newLogger new logger with prefix
 func newLogger(prefix string) logger {
 	return logger{
-		provider: defaultLogger{log.New(os.Stdout, prefix, log.LstdFlags)},
+		provider: defaultLogger{log.New(projectlog.ProtocolOutput("DLT645"), prefix, log.LstdFlags)},
 		has:      0,
 	}
 }

@@ -42,41 +42,6 @@ func (export *Export) registerApi() {
 	//资源库服务
 	restful.HandleFunc(http.MethodGet, route.V1Prefix+"library/model/get", libraryModelGet)
 
-	//sse服务
-	//http.HandleFunc("/sse/log", func(w http.ResponseWriter, r *http.Request) {
-	//	include := r.URL.Query().Get("include")
-	//	exclude := r.URL.Query().Get("exclude")
-	//	w.Header().Set("Content-Type", "text/event-stream")
-	//	w.Header().Set("Cache-Control", "no-cache")
-	//	w.Header().Set("Connection", "keep-alive")
-	//	w.Header().Set("Access-Control-Allow-Origin", "*")
-	//
-	//	//定义一个channel，注册至logger
-	//	loggerChannel := make(chan []byte, 100)
-	//	logger.ChanWriter.Add(loggerChannel)
-	//	defer func() {
-	//		logger.ChanWriter.Remove(loggerChannel)
-	//		close(loggerChannel)
-	//		logger.Logger.Info("sse client disconnected")
-	//	}()
-	//	for bytes := range loggerChannel {
-	//		// 将消息格式化为SSE格式
-	//		message := string(bytes)
-	//		if len(include) > 0 && strings.Index(message, include) == -1 {
-	//			continue
-	//		}
-	//		if len(exclude) > 0 && strings.Index(message, exclude) != -1 {
-	//			continue
-	//		}
-	//		// 写入响应体
-	//		_, e := w.Write(bytes)
-	//		if e != nil {
-	//			break
-	//		}
-	//		//刷新
-	//		w.(http.Flusher).Flush()
-	//	}
-	//})
 	// 第五步：启动 REST 服务
 	// Publish the server before starting its goroutine so Destroy also sees a
 	// server whose ListenAndServe has not been scheduled yet.

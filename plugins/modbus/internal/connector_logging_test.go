@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/orglibs/driver-box/v2/driverbox"
 	"github.com/orglibs/driver-box/v2/driverbox/plugin"
 	"github.com/orglibs/driver-box/v2/internal/logger"
 	"github.com/simonvetter/modbus"
@@ -122,5 +123,21 @@ func TestConnectorSuccessfulCloseRemainsQuiet(t *testing.T) {
 			}
 			c.mutex.Unlock()
 		})
+	}
+}
+
+func TestModbusLogSubscription(t *testing.T) {
+	c, err := newConnector(nil, &ConnectionConfig{Mode: "tcp", Address: "127.0.0.1:502"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := driverbox.SubscribeLog()
+	defer sub.Close()
+	if _, err = c.client.ReadRegisters(0, 0, modbus.HOLDING_REGISTER); err == nil {
+		t.Fatal("zero quantity accepted")
+	}
+	sub.Close()
+	if msg := <-sub.Entries(); !strings.HasPrefix(msg, "[MODBUS] ") || !strings.Contains(msg, "[error]: quantity of registers is 0") {
+		t.Fatal(msg)
 	}
 }

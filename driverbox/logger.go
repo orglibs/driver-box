@@ -20,3 +20,13 @@ import (
 func Log() *zap.Logger {
 	return logger.Logger
 }
+
+// LogSubscription 是独立的只读日志订阅，使用完毕后调用 Close。
+type LogSubscription = logger.Subscription
+
+// SubscribeLog 订阅后续 Zap 日志和 Modbus、DL/T645 的底层日志。
+// 每个订阅缓存 128 条，每条最多 4 KiB 加截断标记。队列满时丢弃新消息，
+// 用 TakeDropped 读取并清零丢弃计数。订阅不改变本地日志等级或协议报文开关。
+func SubscribeLog() *LogSubscription {
+	return logger.Subscribe()
+}

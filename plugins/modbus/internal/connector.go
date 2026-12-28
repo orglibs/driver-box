@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/orglibs/driver-box/v2/driverbox"
 	"github.com/orglibs/driver-box/v2/driverbox/plugin"
+	"github.com/orglibs/driver-box/v2/internal/logger"
 	"github.com/orglibs/driver-box/v2/pkg/config"
 	"github.com/orglibs/driver-box/v2/pkg/convutil"
 	"github.com/orglibs/driver-box/v2/pkg/crontab"
@@ -38,6 +40,7 @@ func newConnector(p *Plugin, cf *ConnectionConfig) (*connector, error) {
 
 	client, err := modbus.NewClient(&modbus.ClientConfiguration{
 		URL:      fmt.Sprintf("%s://%s", cf.Mode, cf.Address),
+		Logger:   log.New(logger.ProtocolOutput("MODBUS"), "", 0),
 		Speed:    cf.BaudRate,
 		DataBits: cf.DataBits,
 		Parity:   cf.Parity,

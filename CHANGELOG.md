@@ -1,5 +1,10 @@
 # 发布记录
 
+## v2.2.10
+
+- 新增 `driverbox.SubscribeLog()`，按需订阅 Zap、Modbus 客户端和 DL/T645 默认日志。原本的文件、控制台输出、日志级别和协议报文开关保持不变。
+- 每个订阅有独立的 128 条队列，单条限制为 4 KiB 加截断标记，满时丢弃新记录。可通过 `TakeDropped()` 读取并清零丢弃计数，通过 `Close()` 取消订阅。没有订阅时跳过消息复制。
+
 ## v2.2.9
 
 - 修复 Modbus 32/64 位数值点（`Uint32`/`Int32`/`Float32`/`Uint64`/`Int64`/`Float64`）在 `byteSwap=true` 时写入错误反转字序的问题，统一通过 `encodeNumeric32Registers` 与 `encodeNumeric64Registers` 仅对每个 16 位寄存器做字节交换，使正反向写入端序与读取完全对齐。
