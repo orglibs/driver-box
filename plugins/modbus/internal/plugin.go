@@ -237,8 +237,6 @@ func (p *Plugin) Destroy() error {
 		luautil.Close(ls)
 		ls = nil
 	}
-	//延迟关闭lua虚拟机，防止lua虚拟机正在使用
-	time.Sleep(time.Second * 1)
 	return nil
 }
 
@@ -250,5 +248,9 @@ func (p *Plugin) destroyLocked() {
 	p.poolMu.Unlock()
 	for _, conn := range old {
 		conn.Close()
+		if c, ok := conn.(*connector); ok && c.virtual {
+			c.activity.Lock()
+			c.activity.Unlock()
+		}
 	}
 }

@@ -256,3 +256,39 @@ func TestLiveCallbackPanicReleasesLocks(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginDestroyDoesNotSleepAndDrainsVirtual(t *testing.T) {
+	start := time.Now()
+	if err := (&Plugin{}).Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("empty plugin Destroy slept too long: %v", elapsed)
+	}
+
+	v := &connector{virtual: true}
+	v.activity.RLock()
+	p := &Plugin{connPool: map[string]closeableConnector{"sim": v}}
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Destroy()
+	}()
+	waitForDrain(t, v)
+	select {
+	case err := <-done:
+		t.Fatalf("Destroy returned before virtual activity drained: %v", err)
+	default:
+	}
+	v.activity.RUnlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Destroy did not finish after virtual activity drained")
+	}
+	if !v.close.Load() {
+		t.Fatal("virtual connector was not closed")
+	}
+}
