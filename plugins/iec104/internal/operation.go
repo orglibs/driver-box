@@ -85,6 +85,12 @@ func (c *connector) Send(data any) error {
 	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
+	if c.ctx.Err() != nil {
+		return errors.New("IEC104 connection closed")
+	}
+	if c.updating {
+		return errConnectionUpdating
+	}
 	c.mu.Lock()
 	generation := c.generation
 	blocked := c.blocked && c.blockedGeneration == generation

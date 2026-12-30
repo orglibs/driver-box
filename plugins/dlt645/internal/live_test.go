@@ -324,3 +324,102 @@ func TestLiveDestroyWaitsForUpdate(t *testing.T) {
 		t.Fatal("destroy blocked after activation")
 	}
 }
+
+func TestLiveMeterFrameValidation(t *testing.T) {
+	for _, tc := range []struct{ address, marker, want string }{
+		{"1", "00000000", "6801000000000068110433333333b216"},
+		{"000000000001", "000000ff", "6801000000000068110432333333b116"},
+		{"123456789012", "00cdfeff", "68129078563412681104323100333116"},
+	} {
+		frame, err := (dlt.Dlt645ConfigClient{MeterNumber: tc.address, DataMarker: tc.marker}).ReadFrame()
+		if err != nil || frame != tc.want {
+			t.Errorf("address %s dataMaker %s: %s %v", tc.address, tc.marker, frame, err)
+		}
+	}
+	p := &Plugin{}
+	p.Initialize(dlt645LiveFixture())
+	defer p.Destroy()
+	for _, tc := range []struct{ address, marker string }{
+		{"0000000000001", "00000000"}, {"12X", "00000000"}, {" 1", "00000000"},
+		{"1", ""}, {"1", "0000000"}, {"1", "000000000"}, {"1", "0000000Z"},
+	} {
+		cfg := dlt645LiveFixture()
+		cfg.DeviceModels[0].Devices[0].Properties["slaveId"] = tc.address
+		cfg.DeviceModels[0].DevicePoints[0]["dataMaker"] = tc.marker
+		assertRejectedUpdate(t, p, cfg)
+	}
+}
+
+func TestLiveInactivePortsNotReserved(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		cfg := dlt645LiveFixture()
+		port := filepath.Join(t.TempDir(), "offline")
+		line := cfg.Connections["line2"].(map[string]any)
+		line["address"], line["virtual"], line["enable"] = port, false, empty
+		if empty {
+			cfg.DeviceModels[0].Devices[1].PointSelection = &config.PointSelection{Mode: "selected", Names: []string{}}
+		}
+		p := &Plugin{}
+		p.Initialize(cfg)
+		defer p.Destroy()
+		if p.connPool["line2"] != nil {
+			t.Fatal("inactive connection reserved a port")
+		}
+		next := cfg.Connections["line1"].(map[string]any)
+		next["address"], next["virtual"] = port, false
+		_, _, abort, err := p.PrepareConnections(cfg, []string{"line1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		abort()
+	}
+}
+
+func TestLiveReconnectChecksPortAfterDisconnect(t *testing.T) {
+	prev := logger.Logger
+	logger.Logger = zap.NewNop()
+	defer func() { logger.Logger = prev }()
+	dir := t.TempDir()
+	addr, alias := filepath.Join(dir, "tty"), filepath.Join(dir, "by-id")
+	if err := os.WriteFile(addr, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := &Plugin{}
+	p.Initialize(dlt645LiveFixture())
+	defer p.Destroy()
+	c, other := p.connPool["line1"], p.connPool["line2"]
+	c.virtual, c.config.Address, c.config.AutoReconnect = false, alias, true
+	other.virtual, other.config.Address = false, addr
+	port := &testMeterPort{Client: c.client.Client}
+	c.client.Client = port
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := port.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(addr, alias); err != nil {
+		t.Skip(err)
+	}
+	// Simulate a scan immediately after losing an already started port.
+	c.devices = nil
+	c.collectOnce(c.config)
+	if port.opens != 1 || !c.needsRestore() {
+		t.Fatal("reconnected to a conflicting port")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	c.collectOnce(c.config)
+	if port.opens != 2 || c.needsRestore() {
+		t.Fatal("failed to recover after conflict cleared")
+	}
+	c.config.AutoReconnect = false
+	if err := port.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.collectOnce(c.config)
+	if port.opens != 2 {
+		t.Fatal("autoReconnect=false ignored")
+	}
+}

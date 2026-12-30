@@ -1,9 +1,8 @@
 package dlt645
 
 import (
+	"encoding/hex"
 	"fmt"
-	"math/big"
-	"strconv"
 	"strings"
 )
 
@@ -12,67 +11,45 @@ type Dlt645ConfigClient struct {
 	DataMarker  string
 }
 
-func (dltconfig *Dlt645ConfigClient) SendMessageToSerial(dlt Client) (response float64, err error) {
-	//表号
-	meterNumberHandle := HexStringToBytes(dltconfig.MeterNumber)
-	meterNumberHandleX := fmt.Sprintf("% x", meterNumberHandle)
-	meterNumberHandleReverse := strings.Split(meterNumberHandleX, " ")
-	for i := 0; i < len(meterNumberHandleReverse)/2; i++ {
-		mid := meterNumberHandleReverse[i]
-		meterNumberHandleReverse[i] = meterNumberHandleReverse[len(meterNumberHandleReverse)-1-i]
-		meterNumberHandleReverse[len(meterNumberHandleReverse)-1-i] = mid
+// NormalizeMeterNumber pads a decimal address to the six BCD bytes on the wire.
+func NormalizeMeterNumber(address string) (string, error) {
+	if len(address) == 0 || len(address) > 12 || strings.Trim(address, "0123456789") != "" {
+		return "", fmt.Errorf("invalid dlt645 slaveId %q, expected 1-12 decimal digits", address)
 	}
-	midMeterNumberHandle := fmt.Sprintf("% s", meterNumberHandleReverse)
-	meterNumberHandleReverseFinished := strings.Replace(midMeterNumberHandle, "[", "", -1)
-	meterNumberHandleReverseFinished = strings.Replace(meterNumberHandleReverseFinished, "]", "", -1)
-	//数据标识
-	DataMarkerHandle := HexStringToBytes(dltconfig.DataMarker)
-	DataMarkerHandleX := fmt.Sprintf("% x", DataMarkerHandle)
-	DataMarkerHandleReverse := strings.Split(DataMarkerHandleX, " ")
-
-	//反转后的数据标识
-	result := make([]string, len(DataMarkerHandleReverse))
-
-	for i := 0; i < len(DataMarkerHandleReverse)/2; i++ {
-		process := func(hexStr string) string {
-			value := new(big.Int)
-			value.SetString(hexStr, 16)
-			value.Add(value, big.NewInt(0x33))
-			return fmt.Sprintf("%02x", value)
-		}
-		result[i] = process(DataMarkerHandleReverse[len(DataMarkerHandleReverse)-i-1])
-		result[len(DataMarkerHandleReverse)-i-1] = process(DataMarkerHandleReverse[i])
-	}
-	midDataMarkerHandle := fmt.Sprintf("% s", result)
-	DataMarkerHandleReverseFinished := strings.Replace(midDataMarkerHandle, "[", "", -1)
-	DataMarkerHandleReverseFinished = strings.Replace(DataMarkerHandleReverseFinished, "]", "", -1)
-
-	messageFinshed := "68 " + meterNumberHandleReverseFinished + " 68" + " 11 " + "04 " + DataMarkerHandleReverseFinished
-	value, err := dlt.SendRawFrame(CheckCode(messageFinshed))
-	return value, err
+	return strings.Repeat("0", 12-len(address)) + address, nil
 }
 
-// 计算出校验码
-func CheckCode(data string) string {
-	midData := data
-	data = strings.ReplaceAll(data, " ", "")
-	total := 0
-	length := len(data)
-	num := 0
-	for num < length {
-		s := data[num : num+2]
-		//16进制转换成10进制
-		totalMid, _ := strconv.ParseUint(s, 16, 32)
-		total += int(totalMid)
-		num = num + 2
+// ReadFrame is shared by release validation and the serial read path.
+func (c Dlt645ConfigClient) ReadFrame() (string, error) {
+	address, err := NormalizeMeterNumber(c.MeterNumber)
+	if err != nil {
+		return "", err
 	}
-	//将校验码前面的所有数通过16进制加起来转换成10进制，然后除256区余数，然后余数转换成16进制，得到的就是校验码
-	mod := total % 256
-	hex, _ := DecConvertToX(mod, 16)
-	len := len(hex)
-	//如果校验位长度不够，就补0，因为校验位必须是要2位
-	if len < 2 {
-		hex = "0" + hex
+	var frame [16]byte
+	frame[0], frame[7], frame[8], frame[9], frame[15] = 0x68, 0x68, 0x11, 0x04, 0x16
+	for i := 0; i < 6; i++ {
+		frame[6-i] = (address[2*i]-'0')<<4 | (address[2*i+1] - '0')
 	}
-	return midData + " " + strings.ToUpper(hex) + " 16"
+	var marker [4]byte
+	if len(c.DataMarker) != 8 {
+		return "", fmt.Errorf("invalid dlt645 dataMaker %q, expected 8 hex digits", c.DataMarker)
+	}
+	if _, err := hex.Decode(marker[:], []byte(c.DataMarker)); err != nil {
+		return "", fmt.Errorf("invalid dlt645 dataMaker %q: %w", c.DataMarker, err)
+	}
+	for i, b := range marker {
+		frame[13-i] = b + 0x33 // byte arithmetic wraps modulo 256
+	}
+	for _, b := range frame[:14] {
+		frame[14] += b
+	}
+	return hex.EncodeToString(frame[:]), nil
+}
+
+func (c *Dlt645ConfigClient) SendMessageToSerial(dlt Client) (float64, error) {
+	frame, err := c.ReadFrame()
+	if err != nil {
+		return 0, err
+	}
+	return dlt.SendRawFrame(frame)
 }

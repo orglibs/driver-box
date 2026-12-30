@@ -59,10 +59,10 @@ func (p *Plugin) Initialize(c config.DeviceConfig) {
 }
 
 // 初始化DL/T645连接池
-func (p *Plugin) initNetworks(config config.DeviceConfig) {
+func (p *Plugin) initNetworks(cfg config.DeviceConfig) {
 	pool := make(map[string]*connector)
 	//某个连接配置有问题，不影响其他连接的建立
-	for key, connConfig := range config.Connections {
+	for key, connConfig := range cfg.Connections {
 		// 按照串口采集
 		connectionConfig := new(ConnectionConfig)
 		if err := convutil.Struct(connConfig, connectionConfig); err != nil {
@@ -70,15 +70,12 @@ func (p *Plugin) initNetworks(config config.DeviceConfig) {
 			continue
 		}
 		connectionConfig.ConnectionKey = key
-		// 打开串口
-		conn, err := newConnector(p, connectionConfig)
-		if err != nil {
-			driverbox.Log().Error("init dlt645 connector error", zap.Any("connection", connConfig), zap.Error(err))
-			//continue
+		if !connectionConfig.Enable || !config.HasDevice(key, cfg) {
+			continue
 		}
-
+		conn := buildConnector(p, connectionConfig)
 		//生成点位采集组
-		for _, model := range config.DeviceModels {
+		for _, model := range cfg.DeviceModels {
 			for _, dev := range model.Devices {
 				if dev.ConnectionKey != conn.config.ConnectionKey {
 					continue
@@ -89,17 +86,28 @@ func (p *Plugin) initNetworks(config config.DeviceConfig) {
 			}
 		}
 
-		//启动采集任务
-		conn.collectTask, err = conn.initCollectTask(connectionConfig)
-		pool[key] = conn
-		if err != nil {
-			driverbox.Log().Error("init connector collect task error", zap.Any("connection", connConfig), zap.Error(err))
+		if len(conn.devices) == 0 {
+			conn.Close()
+			continue
 		}
+		pool[key] = conn
 	}
+	// Publish the complete pool before opening ports so initial opens and
+	// subsequent reconnects check the same set of configured devices.
 	p.poolMu.Lock()
 	p.connPool = pool
 	p.changing = nil
 	p.poolMu.Unlock()
+	for key, conn := range pool {
+		if err := conn.start(); err != nil {
+			driverbox.Log().Error("init dlt645 connector error", zap.String("connection", key), zap.Error(err))
+		}
+		var err error
+		conn.collectTask, err = conn.initCollectTask(conn.config)
+		if err != nil {
+			driverbox.Log().Error("init connector collect task error", zap.String("connection", key), zap.Error(err))
+		}
+	}
 }
 
 // Connector 连接器

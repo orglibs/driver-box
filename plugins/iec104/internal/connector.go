@@ -68,7 +68,8 @@ type connector struct {
 	closeOnce sync.Once
 	started   atomic.Bool
 	// sendMu 将整批读写串行化，选择与执行之间不插入其他控制操作。
-	sendMu sync.Mutex
+	sendMu   sync.Mutex
+	updating bool // guarded by sendMu, cleared on abort
 	// mu 保护 pending、generation 和超时封锁状态；等待确认时不得持有此锁。
 	mu      sync.Mutex
 	pending *pendingCommand

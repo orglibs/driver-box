@@ -3,8 +3,10 @@ package cache
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
+	"github.com/mitchellh/copystructure"
 	"github.com/orglibs/driver-box/v2/internal/shadow"
 	"github.com/orglibs/driver-box/v2/pkg/config"
 )
@@ -31,9 +33,14 @@ type compiledPluginUpdate struct {
 }
 
 func (c *cache) compileUpdate(cfg config.DeviceConfig, keys []string) (*compiledPluginUpdate, error) {
-	if err := cfg.ValidatePointSelections(); err != nil {
-		return nil, err
+	// The host can edit its config for the next release. Both the driver and
+	// cache must use the same private snapshot, including nested point maps.
+	snapshot, err := copystructure.Copy(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot %s configuration: %w", cfg.PluginName, err)
 	}
+	cfg = snapshot.(config.DeviceConfig)
+	keys = slices.Clone(keys)
 	name := cfg.PluginName
 	changed := map[string]bool{}
 	for _, k := range keys {
@@ -48,6 +55,14 @@ func (c *cache) compileUpdate(cfg config.DeviceConfig, keys []string) (*compiled
 		points := map[string]*config.Point{}
 		for i := range m.DevicePoints {
 			p := &m.DevicePoints[i]
+			// Validate before calling Name, checkPoint or PointsFor, which
+			// assume correctly typed JSON fields.
+			if err := validateLivePoint(*p); err != nil {
+				return nil, fmt.Errorf("model %q point[%d]: %w", m.Name, i, err)
+			}
+			if _, exists := points[p.Name()]; exists {
+				return nil, fmt.Errorf("model %q has duplicate point %q", m.Name, p.Name())
+			}
 			checkPoint(&m.Model, p)
 			points[p.Name()] = p
 		}
@@ -142,7 +157,7 @@ func (c *cache) UpdateConnections(cfg config.DeviceConfig, keys []string, commit
 	if err != nil {
 		return err
 	}
-	return u.plugin.UpdateConnections(cfg, keys, commit, func() {
+	return u.plugin.UpdateConnections(u.cfg, u.keys, commit, func() {
 		c.applyCompiled(u)
 		publish()
 	})
@@ -234,11 +249,16 @@ func (c *cache) UpdatePluginConnections(configs []config.DeviceConfig, keys [][]
 		s.commitAndSwap()
 	}
 	c.applyCompiled(compiled...)
+	// Commit and cache publication are irreversible. Activate the swapped
+	// routes on both normal return and panic, before releasing liveMu.
+	defer func() {
+		for len(staged) > 0 {
+			plan := staged[0]
+			staged = staged[1:]
+			plan.activate()
+		}
+	}()
 	publish()
-	for len(staged) > 0 {
-		staged[0].activate()
-		staged = staged[1:]
-	}
 	return nil
 }
 
@@ -294,4 +314,42 @@ func (c *cache) validateUpdate(cfg config.DeviceConfig, changed map[string]bool,
 		}
 	}
 	return plugin, preserve, nil
+}
+
+// Validate the dynamic fields used by cache and export before any route drains.
+// Only the private snapshot is normalized. Cold-start behavior is unchanged.
+func validateLivePoint(p config.Point) error {
+	if name, ok := p["name"].(string); !ok || name == "" {
+		return fmt.Errorf("name must be a nonempty string")
+	}
+	if _, ok := p["description"].(string); !ok {
+		return fmt.Errorf("description must be a string")
+	}
+	for _, key := range []string{"valueType", "reportMode", "units"} {
+		if v, exists := p[key]; exists {
+			if _, ok := v.(string); !ok {
+				return fmt.Errorf("%s must be a string", key)
+			}
+		}
+	}
+	if _, exists := p["scale"]; exists {
+		if _, err := p.ConversionScale(); err != nil {
+			return err
+		}
+		// Scale() expects the same float64 representation as decoded JSON.
+		v := reflect.ValueOf(p["scale"])
+		if !v.CanConvert(reflect.TypeOf(float64(0))) {
+			return fmt.Errorf("scale must be numeric")
+		}
+		p["scale"] = v.Convert(reflect.TypeOf(float64(0))).Float()
+	}
+	if v, exists := p["decimals"]; exists {
+		switch v.(type) {
+		case int, float64:
+		default:
+			return fmt.Errorf("decimals must be numeric")
+		}
+	}
+	_, err := p.Offset()
+	return err
 }

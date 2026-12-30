@@ -24,15 +24,15 @@ func (p *Plugin) UpdateConnections(cfg config.DeviceConfig, keys []string, commi
 	if err != nil {
 		return err
 	}
-	// abort is idempotent after activation. On panic, retire unpublished
-	// resources and release the update lock before unwinding to the host.
 	defer abort()
 	if err := commit(); err != nil {
 		return err
 	}
 	commitAndSwap()
+	// After swap the old routes are gone. Keep the committed routes usable
+	// even if the host's publish callback panics. The panic still propagates.
+	defer activate()
 	publish()
-	activate()
 	return nil
 }
 
@@ -42,15 +42,15 @@ func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (com
 	p.updateMu.Lock()
 	staged := map[string]*connector{}
 	var old []*connector
-	var lockedOld []*connector
 	changingSet := false
 
 	cleanup := func() {
 		defer p.updateMu.Unlock()
-		for _, c := range lockedOld {
+		for _, c := range old {
+			c.sendMu.Lock()
+			c.updating = false
 			c.sendMu.Unlock()
 		}
-		lockedOld = nil
 		if changingSet {
 			p.mu.Lock()
 			for key, c := range staged {
@@ -147,9 +147,12 @@ func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (com
 	changingSet = true
 	p.mu.Unlock()
 
+	// Drain each in-flight batch, then reject sends through old handles.
+	// Another plugin may be waiting for a synchronous export that calls Send.
 	for _, c := range old {
 		c.sendMu.Lock()
-		lockedOld = append(lockedOld, c)
+		c.updating = true
+		c.sendMu.Unlock()
 	}
 
 	var done atomic.Bool
@@ -159,16 +162,9 @@ func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (com
 		}
 	}
 	commitAndSwap = func() {
-		// An export may already have encoded a request on any old session.
-		// Invalidate all such requests under sendMu, then let them return
-		// before Close waits for the export workers.
-		for _, c := range lockedOld {
+		for _, c := range old {
 			c.cancel()
 		}
-		for _, c := range lockedOld {
-			c.sendMu.Unlock()
-		}
-		lockedOld = nil
 		for _, c := range old {
 			_ = c.Close()
 		}

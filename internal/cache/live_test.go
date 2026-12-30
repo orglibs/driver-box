@@ -362,10 +362,67 @@ func TestUpdatePluginConnectionsAbortsOnPanic(t *testing.T) {
 					return nil
 				}, func() { panic(phase) })
 			}()
-			if a.aborts != 1 || b.aborts != 1 || a.activates+b.activates != 0 || !c.liveMu.TryLock() {
+			wantAborts, wantActivates := 1, 0
+			if phase == "publish" {
+				wantAborts, wantActivates = 0, 1
+			}
+			if a.aborts != wantAborts || b.aborts != wantAborts || a.activates != wantActivates || b.activates != wantActivates || !c.liveMu.TryLock() {
 				t.Fatalf("incomplete cleanup: a=%+v b=%+v", a, b)
 			}
 			c.liveMu.Unlock()
+		})
+	}
+}
+
+func TestLiveSnapshotIsIndependent(t *testing.T) {
+	old := logger.Logger
+	logger.Logger = zap.NewNop()
+	t.Cleanup(func() { logger.Logger = old; _ = shadow.Shadow().DeleteDevice("live-a", "live-b") })
+	p := &liveTestPlugin{}
+	c := &cache{mutex: &sync.RWMutex{}, plugins: map[string]cachePlugin{"modbus": {plugin: p}},
+		devices: map[string]cacheDevice{}, models: map[string]cacheModel{}, connections: map[string]cacheConnection{}}
+	cfg := liveTestConfig()
+	cfg.Connections["B"] = map[string]any{"address": "old", "extra": []any{map[string]any{"sub": uint64(1<<60 + 1)}}}
+	m := &cfg.DeviceModels[0]
+	m.DevicePoints[0]["ext"] = map[string]any{"address": 10}
+	m.Devices[1].PointSelection = &config.PointSelection{Mode: "selected", Names: []string{"U"}}
+	if err := c.UpdateConnections(cfg, []string{"A", "B"}, func() error { return nil }, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	conn := cfg.Connections["B"].(map[string]any)
+	conn["address"] = "new"
+	conn["extra"].([]any)[0].(map[string]any)["sub"] = uint64(2)
+	m.Devices[1].Properties["unitID"] = "99"
+	m.DevicePoints[0]["ext"].(map[string]any)["address"] = 20
+	m.Devices[1].PointSelection.Names[0] = "other"
+	_, cached := c.GetConnection("B")
+	b, _ := c.GetDevice("live-b")
+	point, ok := c.GetPointByDevice("live-b", "U")
+	if !ok || b.Properties["unitID"] != "2" || b.PointSelection.Names[0] != "U" || point["ext"].(map[string]any)["address"] != 10 ||
+		cached.(map[string]any)["address"] != "old" || cached.(map[string]any)["extra"].([]any)[0].(map[string]any)["sub"] != uint64(1<<60+1) {
+		t.Fatalf("snapshot was modified: %#v %#v %#v", cached, b, point)
+	}
+	m.Devices[1].PointSelection.Names[0] = "U"
+	if err := c.UpdateConnections(cfg, []string{"A"}, func() error { t.Fatal("committed B without its key"); return nil }, func() {}); err == nil {
+		t.Fatal("accepted missing changed key")
+	}
+}
+
+func TestLiveRejectsInvalidPointBeforeSelection(t *testing.T) {
+	c := &cache{mutex: &sync.RWMutex{}, plugins: map[string]cachePlugin{"modbus": {plugin: &liveTestPlugin{}}}}
+	for field, bad := range map[string]any{"name": 123, "description": nil, "scale": "bad", "valueType": true, "reportMode": 1, "decimals": []any{}, "units": false} {
+		t.Run(field, func(t *testing.T) {
+			cfg := liveTestConfig()
+			m := &cfg.DeviceModels[0]
+			m.Devices[0].PointSelection = &config.PointSelection{Mode: "selected", Names: []string{"U"}}
+			if bad == nil {
+				delete(m.DevicePoints[0], field)
+			} else {
+				m.DevicePoints[0][field] = bad
+			}
+			if err := c.UpdateConnections(cfg, []string{"A", "B"}, func() error { t.Fatal("committed invalid point"); return nil }, func() {}); err == nil {
+				t.Fatal("expected validation error")
+			}
 		})
 	}
 }

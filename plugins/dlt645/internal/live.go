@@ -24,15 +24,15 @@ func (p *Plugin) UpdateConnections(cfg config.DeviceConfig, keys []string, commi
 	if err != nil {
 		return err
 	}
-	// abort is idempotent after activation. On panic, retire unpublished
-	// resources and release the update lock before unwinding to the host.
 	defer abort()
 	if err := commit(); err != nil {
 		return err
 	}
 	commitAndSwap()
+	// After swap the old routes are gone. Keep the committed routes usable
+	// even if the host's publish callback panics. The panic still propagates.
+	defer activate()
 	publish()
-	activate()
 	return nil
 }
 

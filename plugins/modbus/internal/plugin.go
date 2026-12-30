@@ -11,7 +11,6 @@ import (
 	"github.com/orglibs/driver-box/v2/pkg/config"
 	"github.com/orglibs/driver-box/v2/pkg/convutil"
 	"github.com/orglibs/driver-box/v2/pkg/crontab"
-	"github.com/orglibs/driver-box/v2/pkg/luautil"
 	"github.com/simonvetter/modbus"
 	"go.uber.org/zap"
 )
@@ -233,10 +232,7 @@ func (p *Plugin) Destroy() error {
 	p.updateMu.Lock()
 	defer p.updateMu.Unlock()
 	p.destroyLocked()
-	if ls != nil {
-		luautil.Close(ls)
-		ls = nil
-	}
+	closeMockLua()
 	return nil
 }
 
@@ -248,9 +244,5 @@ func (p *Plugin) destroyLocked() {
 	p.poolMu.Unlock()
 	for _, conn := range old {
 		conn.Close()
-		if c, ok := conn.(*connector); ok && c.virtual {
-			c.activity.Lock()
-			c.activity.Unlock()
-		}
 	}
 }

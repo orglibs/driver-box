@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"sync"
 
 	"github.com/orglibs/driver-box/v2/driverbox"
 	"github.com/orglibs/driver-box/v2/pkg/config"
@@ -13,9 +14,14 @@ import (
 	"go.uber.org/zap"
 )
 
+// Protect the shared Lua state through table creation, invocation and close.
+// Never hold this lock during Export, which may synchronously reload the plugin.
+var mockMu sync.Mutex
 var ls *lua.LState
 
 func InitMockLua() {
+	mockMu.Lock()
+	defer mockMu.Unlock()
 	if ls == nil {
 		path := filepath.Join(config.ResourcePath, "driver", "modbus", "converter.lua")
 		if !fileutil.FileExists(path) {
@@ -31,7 +37,22 @@ func InitMockLua() {
 		}
 	}
 }
+
+func closeMockLua() {
+	mockMu.Lock()
+	defer mockMu.Unlock()
+	if ls != nil {
+		luautil.Close(ls)
+		ls = nil
+	}
+}
+
 func (c *connector) mockRead(slaveId uint8, registerType string, address, quantity uint16) (values []uint16, err error) {
+	mockMu.Lock()
+	defer mockMu.Unlock()
+	if c.close.Load() {
+		return nil, errors.New("connection closed")
+	}
 	if ls == nil {
 		return nil, errors.New("lua vm is nil")
 	}
@@ -44,6 +65,11 @@ func (c *connector) mockRead(slaveId uint8, registerType string, address, quanti
 }
 
 func (c *connector) mockWrite(slaveID uint8, registerType primaryTable, address uint16, values []uint16) error {
+	mockMu.Lock()
+	defer mockMu.Unlock()
+	if c.close.Load() {
+		return errors.New("connection closed")
+	}
 	if ls == nil {
 		return errors.New("lua vm is nil")
 	}

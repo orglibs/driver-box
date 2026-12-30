@@ -113,7 +113,7 @@ func TestLiveCloseDrainsExportWithEncodedRequest(t *testing.T) {
 	}
 	select {
 	case err := <-sent:
-		if err == nil || err.Error() != "IEC104 connection closed" {
+		if err == nil || (!errors.Is(err, errConnectionUpdating) && err.Error() != "IEC104 connection closed") {
 			t.Fatalf("retired connector did not reject the old request: %v", err)
 		}
 	default:
@@ -212,5 +212,62 @@ func TestLiveDestroyWaitsForUpdate(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("destroy blocked after activation")
+	}
+}
+
+// A later plugin's PrepareConnections can wait on an export callback that
+// encoded an IEC104 request before the batch started. It must finish before swap.
+func TestLivePreparedSendDoesNotBlockOtherPlugins(t *testing.T) {
+	cfg := iec104LiveFixture()
+	s, err := parseSettings(cfg.Connections["line1"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ConnectionKey = "line1"
+	c, err := newConnector(s, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Plugin{connections: map[string]*connector{"line1": c}, devices: map[string]*connector{"dev1": c}}
+	defer p.Destroy()
+	req, err := c.Encode("dev1", plugin.ReadMode, plugin.PointData{PointName: "v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, abort, err := p.PrepareConnections(config.DeviceConfig{}, []string{"line1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer abort()
+	result := make(chan error, 1)
+	go func() { result <- c.Send(req) }()
+	select {
+	case err := <-result:
+		if !errors.Is(err, errConnectionUpdating) {
+			t.Fatalf("prepared send: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("send blocked while another plugin is draining")
+	}
+	abort()
+	if err := c.Send(req); err == nil || err.Error() != "IEC104 data transfer is not active" {
+		t.Fatalf("abort did not restore the original session: %v", err)
+	}
+}
+
+func TestLivePublishPanicKeepsCommittedRoute(t *testing.T) {
+	p := &Plugin{connections: map[string]*connector{}, devices: map[string]*connector{}}
+	defer p.Destroy()
+	func() {
+		defer func() {
+			if recover() != "publish" {
+				t.Fatal("publish panic lost")
+			}
+		}()
+		_ = p.UpdateConnections(iec104LiveFixture(), []string{"line1"}, func() error { return nil }, func() { panic("publish") })
+	}()
+	conn, err := p.Connector("dev1")
+	if err != nil || !conn.(*connector).started.Load() || conn.(*connector).ctx.Err() != nil {
+		t.Fatalf("lost committed route: %v", err)
 	}
 }

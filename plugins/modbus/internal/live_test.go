@@ -2,6 +2,8 @@ package internal
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/orglibs/driver-box/v2/driverbox/plugin"
 	"github.com/orglibs/driver-box/v2/internal/testutil/exporttest"
 	"github.com/orglibs/driver-box/v2/pkg/config"
+	"github.com/orglibs/driver-box/v2/pkg/luautil"
 )
 
 func TestUpdateConnectionsIsolation(t *testing.T) {
@@ -267,19 +270,23 @@ func TestPluginDestroyDoesNotSleepAndDrainsVirtual(t *testing.T) {
 	}
 
 	v := &connector{virtual: true}
-	v.activity.RLock()
+	mockMu.Lock()
 	p := &Plugin{connPool: map[string]closeableConnector{"sim": v}}
 	done := make(chan error, 1)
 	go func() {
 		done <- p.Destroy()
 	}()
-	waitForDrain(t, v)
+	deadline := time.Now().Add(time.Second)
+	for !v.close.Load() && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
 	select {
 	case err := <-done:
-		t.Fatalf("Destroy returned before virtual activity drained: %v", err)
+		mockMu.Unlock()
+		t.Fatalf("Destroy returned while Lua was in use: %v", err)
 	default:
 	}
-	v.activity.RUnlock()
+	mockMu.Unlock()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -291,4 +298,35 @@ func TestPluginDestroyDoesNotSleepAndDrainsVirtual(t *testing.T) {
 	if !v.close.Load() {
 		t.Fatal("virtual connector was not closed")
 	}
+}
+
+func TestLiveVirtualDestroyFromExport(t *testing.T) {
+	p := &Plugin{}
+	exporttest.Run(t, ProtocolName, p, func(_ *exporttest.Recorder) {
+		script := filepath.Join(t.TempDir(), "mock.lua")
+		if err := os.WriteFile(script, []byte(`function mockRead(...) return "[42]" end`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		ls, err = luautil.InitLuaVM(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := &connector{virtual: true, config: &ConnectionConfig{}}
+		p.connPool = map[string]closeableConnector{"sim": v}
+		driverbox.EnableExport(&liveExport{onData: func() { _ = p.Destroy() }})
+		g := &pointGroup{UnitID: 1, RegisterType: HoldingRegister, Quantity: 1, Points: []*Point{{
+			Point: config.Point{"name": "U"}, DeviceId: "A", RegisterType: HoldingRegister, Quantity: 1, RawType: ValueTypeUint16,
+		}}}
+		done := make(chan error, 1)
+		go func() { done <- v.Send(command{Mode: plugin.ReadMode, Value: g}) }()
+		select {
+		case err := <-done:
+			if err != nil || !v.close.Load() || ls != nil {
+				t.Fatalf("destroy from synchronous export failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("destroy blocked on its own export")
+		}
+	})
 }

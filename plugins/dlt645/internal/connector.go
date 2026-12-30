@@ -3,7 +3,6 @@ package internal
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/orglibs/driver-box/v2/driverbox"
@@ -37,11 +36,8 @@ func buildConnector(p *Plugin, cf *ConnectionConfig) *connector {
 
 	client := dltcon.NewClient(provider)
 	client.LogMode(cf.ProtocolLogEnabled)
-	if cf.AutoReconnect {
-		client.SetAutoReconnect(1)
-	} else {
-		client.SetAutoReconnect(0)
-	}
+	// Only the connector may reopen a port, after checking current aliases.
+	client.SetAutoReconnect(0)
 	return &connector{
 		config:  cf,
 		plugin:  p,
@@ -54,19 +50,25 @@ func buildConnector(p *Plugin, cf *ConnectionConfig) *connector {
 func (c *connector) start() error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	if c.virtual || c.client == nil || c.closed.Load() || c.started {
+	if c.virtual || c.client == nil || c.closed.Load() {
 		return nil
 	}
-	// An offline by-id link can appear or change targets after preparation.
-	if c.liveReady != nil || c.restorePending {
-		key := c.config.ConnectionKey
-		ports := map[string]string{normalizePortAddress(c.config.Address): key}
-		if err := c.plugin.checkSerialPorts(ports, map[string]bool{key: true}); err != nil {
-			c.restorePending = true
-			return err
-		}
+	if c.started && (!c.config.AutoReconnect || c.client.IsConnected()) {
+		return nil
 	}
-	if err := c.client.Start(); err != nil {
+	key := c.config.ConnectionKey
+	ports := map[string]string{normalizePortAddress(c.config.Address): key}
+	if err := c.plugin.checkSerialPorts(ports, map[string]bool{key: true}); err != nil {
+		c.restorePending = true
+		return err
+	}
+	// Start also launches the request worker. A disconnected client already
+	// has a worker, so only reopen its transport.
+	open := c.client.Start
+	if c.started {
+		open = c.client.Connect
+	}
+	if err := open(); err != nil {
 		c.restorePending = true
 		return err
 	}
@@ -78,13 +80,7 @@ func (c *connector) start() error {
 func (c *connector) needsRestore() bool {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return c.restorePending
-}
-
-func newConnector(p *Plugin, cf *ConnectionConfig) (*connector, error) {
-	conn := buildConnector(p, cf)
-	err := conn.start()
-	return conn, err
+	return c.restorePending || (c.started && c.config.AutoReconnect && !c.client.IsConnected())
 }
 
 const dlt645LogInterval = 30 * time.Second
@@ -271,7 +267,8 @@ func (c *connector) collectOnce(conf *ConnectionConfig) {
 func (c *connector) createPointGroup(conf *ConnectionConfig, model config.DeviceModel, dev config.Device) error {
 	groupIndex := 0
 	var firstErr error
-	if _, err := getMeterAddress(dev.Properties); err != nil {
+	address, err := getMeterAddress(dev.Properties)
+	if err != nil {
 		return err
 	}
 	points, selectionErr := model.PointsFor(dev)
@@ -284,6 +281,9 @@ func (c *connector) createPointGroup(conf *ConnectionConfig, model config.Device
 			continue
 		}
 		ext, err := convToPointExtend(point)
+		if err == nil {
+			_, err = (dlt.Dlt645ConfigClient{MeterNumber: address, DataMarker: ext.DataMaker}).ReadFrame()
+		}
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("invalid point %v: %w", point["name"], err)
@@ -296,9 +296,10 @@ func (c *connector) createPointGroup(conf *ConnectionConfig, model config.Device
 			duration = time.Second
 		}
 
-		device, err := c.createDevice(dev.Properties)
-		if err != nil {
-			return err
+		device := c.devices[address]
+		if device == nil {
+			device = &slaveDevice{address: address}
+			c.devices[address] = device
 		}
 
 		ext.DeviceId = dev.ID
@@ -309,7 +310,7 @@ func (c *connector) createPointGroup(conf *ConnectionConfig, model config.Device
 			Points: []*Point{
 				ext,
 			},
-			SlaveId:   dev.Properties["slaveId"],
+			SlaveId:   address,
 			DataMaker: ext.DataMaker,
 		})
 		groupIndex++
@@ -433,29 +434,6 @@ func convToPointExtend(extends config.Point) (*Point, error) {
 	return extend, nil
 }
 
-func (c *connector) createDevice(properties map[string]string) (d *slaveDevice, err error) {
-	address, err := getMeterAddress(properties)
-	if err != nil {
-		return nil, err
-	}
-	d, ok := c.devices[address]
-	if ok {
-		return d, nil
-	}
-
-	var group []*pointGroup
-	d = &slaveDevice{
-		address:    address,
-		pointGroup: group,
-	}
-	c.devices[address] = d
-	return d, nil
-}
-
 func getMeterAddress(properties map[string]string) (string, error) {
-	address := properties["slaveId"]
-	if strings.TrimSpace(address) == "" {
-		return "", errors.New("missing dlt645 slaveId")
-	}
-	return address, nil
+	return dlt.NormalizeMeterNumber(properties["slaveId"])
 }
