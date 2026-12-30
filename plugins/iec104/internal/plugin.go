@@ -15,19 +15,24 @@ const ProtocolName = "iec104"
 
 // Plugin 为所有 IEC104 主站连接提供生命周期管理和按设备寻址。
 type Plugin struct {
+	updateMu    sync.Mutex
 	mu          sync.RWMutex          // 保护连接表，允许业务查询与销毁并发。
 	connections map[string]*connector // 连接 Key -> 唯一 TCP 会话。
 	devices     map[string]*connector // 设备 ID -> 所属连接；允许多对一。
+	changing    map[string]bool       // 正在热更新的连接 Key 集合。
 }
 
 var _ plugin.Plugin = (*Plugin)(nil)
 
 func (p *Plugin) Initialize(cfg config.DeviceConfig) {
-	_ = p.Destroy()
+	p.updateMu.Lock()
+	defer p.updateMu.Unlock()
+	p.destroyLocked()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.connections = make(map[string]*connector)
 	p.devices = make(map[string]*connector)
+	p.changing = nil
 	for key, raw := range cfg.Connections {
 		var base plugin.BaseConnection
 		if err := convert(raw, &base); err != nil {
@@ -58,6 +63,7 @@ func (p *Plugin) Initialize(cfg config.DeviceConfig) {
 			continue
 		}
 		if len(c.nodes) == 0 {
+			_ = c.Close()
 			continue
 		}
 		if err := c.start(); err != nil {
@@ -78,17 +84,27 @@ func (p *Plugin) Connector(deviceID string) (plugin.Connector, error) {
 	if !ok {
 		return nil, fmt.Errorf("IEC104 device %q has no enabled connection", deviceID)
 	}
+	if p.changing[c.settings.ConnectionKey] {
+		return nil, errConnectionUpdating
+	}
 	return c, nil
 }
 
 func (p *Plugin) Destroy() error {
+	p.updateMu.Lock()
+	defer p.updateMu.Unlock()
+	p.destroyLocked()
+	return nil
+}
+
+func (p *Plugin) destroyLocked() {
 	p.mu.Lock()
 	connections := p.connections
 	p.connections = nil
 	p.devices = nil
+	p.changing = nil
 	p.mu.Unlock()
 	for _, c := range connections {
 		_ = c.Close()
 	}
-	return nil
 }

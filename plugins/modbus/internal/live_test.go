@@ -217,3 +217,42 @@ func TestLiveBitEncodeDrainsBeforeCommit(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveCallbackPanicReleasesLocks(t *testing.T) {
+	for _, phase := range []string{"commit", "publish"} {
+		t.Run(phase, func(t *testing.T) {
+			old := &connector{}
+			p := &Plugin{connPool: map[string]closeableConnector{"A": old}}
+			func() {
+				defer func() {
+					if recover() != phase {
+						t.Fatal("callback panic did not propagate")
+					}
+				}()
+				p.UpdateConnections(config.DeviceConfig{}, []string{"A"}, func() error {
+					if phase == "commit" {
+						panic(phase)
+					}
+					return nil
+				}, func() { panic(phase) })
+			}()
+			if !p.updateMu.TryLock() {
+				t.Fatal("update mutex still held")
+			}
+			p.updateMu.Unlock()
+			if !old.activity.TryRLock() {
+				t.Fatal("old activity lock still held")
+			}
+			old.activity.RUnlock()
+			if p.changing["A"] {
+				t.Fatal("route still blocked")
+			}
+			if phase == "commit" && (p.connPool["A"] != old || old.close.Load()) {
+				t.Fatal("old route lost before swap")
+			}
+			if phase == "publish" && (p.connPool["A"] != nil || !old.close.Load()) {
+				t.Fatal("retired route restored after swap")
+			}
+		})
+	}
+}

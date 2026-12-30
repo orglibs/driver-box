@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/orglibs/driver-box/v2/driverbox"
@@ -65,6 +66,7 @@ type connector struct {
 	exportDone chan struct{}
 	// closeOnce 保证热重载、重复 Destroy、并发 Close 只关闭一次。
 	closeOnce sync.Once
+	started   atomic.Bool
 	// sendMu 将整批读写串行化，选择与执行之间不插入其他控制操作。
 	sendMu sync.Mutex
 	// mu 保护 pending、generation 和超时封锁状态；等待确认时不得持有此锁。
@@ -176,6 +178,7 @@ func (c *connector) start() error {
 		c.cancel()
 		return err
 	}
+	c.started.Store(true)
 	go c.maintain()
 	go func() {
 		defer close(c.exportDone)

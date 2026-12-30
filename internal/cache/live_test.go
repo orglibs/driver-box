@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
@@ -205,5 +206,166 @@ func TestLiveCacheValidationAndShadowPreserve(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+type stagedTestPlugin struct {
+	swaps     int
+	activates int
+	aborts    int
+	failPrep  error
+}
+
+func (p *stagedTestPlugin) Initialize(config.DeviceConfig)             {}
+func (p *stagedTestPlugin) Connector(string) (plugin.Connector, error) { return nil, nil }
+func (p *stagedTestPlugin) Destroy() error                             { return nil }
+func (p *stagedTestPlugin) UpdateConnections(config.DeviceConfig, []string, func() error, func()) error {
+	return nil
+}
+func (p *stagedTestPlugin) PrepareConnections(config.DeviceConfig, []string) (func(), func(), func(), error) {
+	if p.failPrep != nil {
+		return nil, nil, nil, p.failPrep
+	}
+	return func() { p.swaps++ }, func() { p.activates++ }, func() { p.aborts++ }, nil
+}
+
+func TestUpdatePluginConnectionsBatchAtomicity(t *testing.T) {
+	pA := &stagedTestPlugin{}
+	pB := &stagedTestPlugin{}
+	c := &cache{
+		mutex: &sync.RWMutex{},
+		plugins: map[string]cachePlugin{
+			"iec104": {plugin: pA},
+			"dlt645": {plugin: pB},
+		},
+		models:      map[string]cacheModel{},
+		devices:     map[string]cacheDevice{},
+		connections: map[string]cacheConnection{},
+	}
+	cfgA := config.DeviceConfig{
+		PluginName:  "iec104",
+		Connections: map[string]any{"iec1": map[string]any{"enable": true}},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{Name: "m-iec", ModelID: "m-iec", DevicePoints: []config.Point{
+				{"name": "p1", "description": "p1", "readWrite": "R", "valueType": "float", "reportMode": "change"},
+			}},
+			Devices: []config.Device{{ID: "batch-iec-1", ConnectionKey: "iec1"}},
+		}},
+	}
+	cfgB := config.DeviceConfig{
+		PluginName:  "dlt645",
+		Connections: map[string]any{"dlt1": map[string]any{"enable": true}},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{Name: "m-dlt", ModelID: "m-dlt", DevicePoints: []config.Point{
+				{"name": "p2", "description": "p2", "readWrite": "R", "valueType": "float", "reportMode": "change"},
+			}},
+			Devices: []config.Device{{ID: "batch-dlt-1", ConnectionKey: "dlt1"}},
+		}},
+	}
+	defer func() {
+		_ = shadow.Shadow().DeleteDevice("batch-iec-1")
+		_ = shadow.Shadow().DeleteDevice("batch-dlt-1")
+	}()
+
+	// Commit failure must abort both plugins and leave cache untouched.
+	reject := errors.New("reject batch")
+	published := 0
+	if err := c.UpdatePluginConnections([]config.DeviceConfig{cfgA, cfgB}, [][]string{{"iec1"}, {"dlt1"}}, func() error { return reject }, func() { published++ }); !errors.Is(err, reject) {
+		t.Fatalf("expected reject error, got %v", err)
+	}
+	if pA.aborts != 1 || pB.aborts != 1 || published != 0 || len(c.devices) != 0 {
+		t.Fatalf("batch commit failure did not roll back cleanly: pA=%+v pB=%+v pub=%d devs=%d", pA, pB, published, len(c.devices))
+	}
+
+	// DL/T645 prepares first in name order. The next plugin can still veto
+	// the batch, in which case the first plugin must restore its ports.
+	pA.failPrep = errors.New("reject IEC104 preparation")
+	err := c.UpdatePluginConnections([]config.DeviceConfig{cfgA, cfgB}, [][]string{{"iec1"}, {"dlt1"}},
+		func() error { t.Fatal("unexpected commit"); return nil }, func() { published++ })
+	if !errors.Is(err, pA.failPrep) || pA.aborts != 1 || pB.aborts != 2 || published != 0 || len(c.devices) != 0 {
+		t.Fatalf("failed preparation did not abort earlier plans: %v, %+v, %+v", err, pA, pB)
+	}
+	pA.failPrep = nil
+
+	// Successful batch updates both plugins in a single publish.
+	if err := c.UpdatePluginConnections([]config.DeviceConfig{cfgA, cfgB}, [][]string{{"iec1"}, {"dlt1"}}, func() error { return nil }, func() { published++ }); err != nil {
+		t.Fatalf("UpdatePluginConnections: %v", err)
+	}
+	if pA.swaps != 1 || pA.activates != 1 || pB.swaps != 1 || pB.activates != 1 || published != 1 {
+		t.Fatalf("unexpected batch counts: pA=%+v pB=%+v pub=%d", pA, pB, published)
+	}
+	if _, ok := c.GetDevice("batch-iec-1"); !ok {
+		t.Fatal("missing batch-iec-1 after batch update")
+	}
+	if _, ok := c.GetDevice("batch-dlt-1"); !ok {
+		t.Fatal("missing batch-dlt-1 after batch update")
+	}
+}
+
+func TestUpdatePluginConnectionsRejectsBatchCollisions(t *testing.T) {
+	for _, kind := range []string{"device", "model", "connection"} {
+		t.Run(kind, func(t *testing.T) {
+			a, b := &stagedTestPlugin{}, &stagedTestPlugin{}
+			c := &cache{
+				mutex:   &sync.RWMutex{},
+				plugins: map[string]cachePlugin{"iec104": {plugin: a}, "dlt645": {plugin: b}},
+				models:  map[string]cacheModel{}, devices: map[string]cacheDevice{}, connections: map[string]cacheConnection{},
+			}
+			build := func(name string) config.DeviceConfig {
+				cfg := liveTestConfig()
+				cfg.PluginName = name
+				key := name
+				if kind == "connection" {
+					key = "shared"
+				}
+				cfg.Connections = map[string]any{key: "addr"}
+				m := &cfg.DeviceModels[0]
+				if kind != "model" {
+					m.Name = name
+				}
+				m.Devices = m.Devices[:1]
+				m.Devices[0].ConnectionKey = key
+				if kind != "device" {
+					m.Devices[0].ID = name
+				}
+				return cfg
+			}
+			x, y := build("iec104"), build("dlt645")
+			keys := [][]string{{x.DeviceModels[0].Devices[0].ConnectionKey}, {y.DeviceModels[0].Devices[0].ConnectionKey}}
+			err := c.UpdatePluginConnections([]config.DeviceConfig{x, y}, keys, func() error { t.Error("committed collision"); return errors.New("unexpected commit") }, func() { t.Error("published collision") })
+			if err == nil || a.aborts+b.aborts != 0 {
+				t.Fatalf("expected rejection before prepare: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdatePluginConnectionsAbortsOnPanic(t *testing.T) {
+	for _, phase := range []string{"commit", "publish"} {
+		t.Run(phase, func(t *testing.T) {
+			a, b := &stagedTestPlugin{}, &stagedTestPlugin{}
+			c := &cache{
+				mutex:   &sync.RWMutex{},
+				plugins: map[string]cachePlugin{"iec104": {plugin: a}, "dlt645": {plugin: b}},
+			}
+			cfg := []config.DeviceConfig{{PluginName: "iec104"}, {PluginName: "dlt645"}}
+			func() {
+				defer func() {
+					if recover() != phase {
+						t.Fatal("callback panic did not propagate")
+					}
+				}()
+				c.UpdatePluginConnections(cfg, [][]string{nil, nil}, func() error {
+					if phase == "commit" {
+						panic(phase)
+					}
+					return nil
+				}, func() { panic(phase) })
+			}()
+			if a.aborts != 1 || b.aborts != 1 || a.activates+b.activates != 0 || !c.liveMu.TryLock() {
+				t.Fatalf("incomplete cleanup: a=%+v b=%+v", a, b)
+			}
+			c.liveMu.Unlock()
+		})
 	}
 }

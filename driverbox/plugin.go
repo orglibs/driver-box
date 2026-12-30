@@ -152,21 +152,19 @@ func EnablePlugin(name string, plugin plugin.Plugin) {
 }
 
 // ReloadPlugin 重启指定名称的插件
-// 先调用插件的 Destroy 方法释放资源，然后使用原始配置重新初始化
+// 先调用插件的 Destroy 方法释放资源，然后使用最新配置重新初始化
 // 参数:
 //   - pluginName: 需要重启的插件名称
 //
 // 重启流程:
-//   - 获取插件的原始配置
 //   - 调用插件的Destroy方法释放资源
-//   - 使用原始配置重新调用Initialize方法
+//   - 等待在途热更新完成后读取配置，重新调用Initialize方法
 //
 // 此函数主要用于热重载插件配置或修复插件状态异常
 func ReloadPlugin(pluginName string) {
-	cfg := cache.GetConfig(pluginName)
 	p := plugins.plugins[pluginName]
 	p.Destroy()
-	p.Initialize(cfg)
+	p.Initialize(cache.GetConfig(pluginName))
 }
 
 // ReloadPlugins 重启所有已注册的插件

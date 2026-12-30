@@ -83,6 +83,7 @@ type connector struct {
 func (p *Plugin) Initialize(c config.DeviceConfig) {
 	p.updateMu.Lock()
 	defer p.updateMu.Unlock()
+	p.destroyLocked()
 	p.config = c
 	//初始化连接池
 	p.initNetworks(c)
@@ -201,6 +202,7 @@ func (p *Plugin) initNetworks(config config.DeviceConfig) {
 	}
 	p.poolMu.Lock()
 	p.connPool = pool
+	p.changing = nil
 	p.poolMu.Unlock()
 }
 
@@ -228,13 +230,7 @@ func (p *Plugin) Connector(deviceId string) (conn plugin.Connector, err error) {
 func (p *Plugin) Destroy() error {
 	p.updateMu.Lock()
 	defer p.updateMu.Unlock()
-	p.poolMu.Lock()
-	old := p.connPool
-	p.connPool = nil
-	p.poolMu.Unlock()
-	for _, conn := range old {
-		conn.Close()
-	}
+	p.destroyLocked()
 	if ls != nil {
 		luautil.Close(ls)
 		ls = nil
@@ -242,4 +238,15 @@ func (p *Plugin) Destroy() error {
 	//延迟关闭lua虚拟机，防止lua虚拟机正在使用
 	time.Sleep(time.Second * 1)
 	return nil
+}
+
+func (p *Plugin) destroyLocked() {
+	p.poolMu.Lock()
+	old := p.connPool
+	p.connPool = nil
+	p.changing = nil
+	p.poolMu.Unlock()
+	for _, conn := range old {
+		conn.Close()
+	}
 }

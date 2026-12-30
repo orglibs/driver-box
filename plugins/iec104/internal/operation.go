@@ -169,10 +169,12 @@ func (c *connector) Close() error {
 	c.closeOnce.Do(func() {
 		c.cancel()
 		c.failPending(errors.New("IEC104 connection closed"))
-		_ = c.client.Close()
-		c.client.Wait()
-		<-c.done
-		<-c.exportDone
+		if c.started.Load() {
+			_ = c.client.Close()
+			c.client.Wait()
+			<-c.done
+			<-c.exportDone
+		}
 	})
 	return nil
 }

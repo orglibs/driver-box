@@ -3,6 +3,7 @@ package internal
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/orglibs/driver-box/v2/driverbox"
@@ -15,7 +16,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func newConnector(p *Plugin, cf *ConnectionConfig) (*connector, error) {
+func buildConnector(p *Plugin, cf *ConnectionConfig) *connector {
 	if cf.MinInterval == 0 {
 		cf.MinInterval = 100
 	}
@@ -41,18 +42,48 @@ func newConnector(p *Plugin, cf *ConnectionConfig) (*connector, error) {
 	} else {
 		client.SetAutoReconnect(0)
 	}
-	//cf.Ls = p.ls
-	//cf.ScriptEnable = helper.ScriptExists(p.config.Key)
-	conn := &connector{
+	return &connector{
 		config:  cf,
 		plugin:  p,
 		client:  client,
 		virtual: cf.Virtual,
 		devices: make(map[string]*slaveDevice),
 	}
+}
 
-	err := client.Start()
+func (c *connector) start() error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.virtual || c.client == nil || c.closed.Load() || c.started {
+		return nil
+	}
+	// An offline by-id link can appear or change targets after preparation.
+	if c.liveReady != nil || c.restorePending {
+		key := c.config.ConnectionKey
+		ports := map[string]string{normalizePortAddress(c.config.Address): key}
+		if err := c.plugin.checkSerialPorts(ports, map[string]bool{key: true}); err != nil {
+			c.restorePending = true
+			return err
+		}
+	}
+	if err := c.client.Start(); err != nil {
+		c.restorePending = true
+		return err
+	}
+	c.started = true
+	c.restorePending = false
+	return nil
+}
 
+func (c *connector) needsRestore() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.restorePending
+}
+
+func newConnector(p *Plugin, cf *ConnectionConfig) (*connector, error) {
+	conn := buildConnector(p, cf)
+	err := conn.start()
 	return conn, err
 }
 
@@ -73,6 +104,20 @@ func (c *connector) initCollectTask(conf *ConnectionConfig) (*crontab.Future, er
 
 	//注册定时采集任务
 	return driverbox.AddFunc(scanInterval.String(), func() {
+		if c.liveReady != nil && !c.liveReady.Load() {
+			return
+		}
+		c.activity.Lock()
+		defer c.activity.Unlock()
+		if c.closed.Load() {
+			return
+		}
+		if c.needsRestore() {
+			if err := c.start(); err != nil {
+				driverbox.Log().Error("retry dlt645 port open", zap.String("connection", conf.ConnectionKey), zap.Error(err))
+				return
+			}
+		}
 		//遍历所有通讯设备
 		for unitID, device := range c.devices {
 			if len(device.pointGroup) == 0 {
@@ -81,7 +126,7 @@ func (c *connector) initCollectTask(conf *ConnectionConfig) (*crontab.Future, er
 			}
 			//批量遍历通讯设备下的点位，并将结果关联至物模型设备
 			for i, group := range device.pointGroup {
-				if c.close {
+				if c.closed.Load() {
 					driverbox.Log().Warn("dlt645 connection is closed, ignore collect task!", zap.String("key", c.config.ConnectionKey))
 					break
 				}
@@ -115,13 +160,17 @@ func (c *connector) initCollectTask(conf *ConnectionConfig) (*crontab.Future, er
 	})
 }
 
-// 采集任务分组
-func (c *connector) createPointGroup(conf *ConnectionConfig, model config.DeviceModel, dev config.Device) {
+// 普通启动保留所有能解析的点位。热更新调用方检查返回值，拒绝不完整的分组。
+func (c *connector) createPointGroup(conf *ConnectionConfig, model config.DeviceModel, dev config.Device) error {
 	groupIndex := 0
+	var firstErr error
+	if _, err := getMeterAddress(dev.Properties); err != nil {
+		return err
+	}
 	points, selectionErr := model.PointsFor(dev)
 	if selectionErr != nil {
 		driverbox.Log().Error("invalid device point selection", zap.Error(selectionErr))
-		return
+		return selectionErr
 	}
 	for _, point := range points {
 		if point.ReadWrite() != config.ReadWrite_R && point.ReadWrite() != config.ReadWrite_RW {
@@ -129,10 +178,11 @@ func (c *connector) createPointGroup(conf *ConnectionConfig, model config.Device
 		}
 		ext, err := convToPointExtend(point)
 		if err != nil {
-			driverbox.Log().Error("error dlt645 point config", zap.String("deviceId", dev.ID), zap.Any("point", point), zap.Error(err))
+			if firstErr == nil {
+				firstErr = fmt.Errorf("invalid point %v: %w", point["name"], err)
+			}
 			continue
 		}
-		ext.DeviceId = dev.ID
 		duration, err := time.ParseDuration(ext.Duration)
 		if err != nil {
 			driverbox.Log().Error("error dlt645 duration config", zap.String("deviceId", dev.ID), zap.Any("config", point), zap.Error(err))
@@ -141,8 +191,7 @@ func (c *connector) createPointGroup(conf *ConnectionConfig, model config.Device
 
 		device, err := c.createDevice(dev.Properties)
 		if err != nil {
-			driverbox.Log().Error("error dlt645 device config", zap.String("deviceId", dev.ID), zap.Any("config", point), zap.Error(err))
-			continue
+			return err
 		}
 
 		ext.DeviceId = dev.ID
@@ -158,7 +207,7 @@ func (c *connector) createPointGroup(conf *ConnectionConfig, model config.Device
 		})
 		groupIndex++
 	}
-
+	return firstErr
 }
 
 // Send 发送数据
@@ -183,11 +232,17 @@ func (c *connector) Release() (err error) {
 }
 
 func (c *connector) Close() {
-	c.close = true
+	c.closed.Store(true)
 	if c.collectTask != nil {
 		c.collectTask.Disable()
 	}
-	_ = c.client.Close()
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.restorePending = false
+	c.started = false
+	if c.client != nil {
+		_ = c.client.Close()
+	}
 }
 
 // ensureInterval 确保与前一次IO至少间隔minInterval毫秒
@@ -249,7 +304,7 @@ func (c *connector) sendWriteCommand() error {
 // read 读操作
 // 首次读取失败，将尝试重连 dlt645 连接
 func (c *connector) read(address, dataMaker string) (values float64, err error) {
-	readconfig := &dlt.Dlt645ConfigClient{address, dataMaker}
+	readconfig := &dlt.Dlt645ConfigClient{MeterNumber: address, DataMarker: dataMaker}
 	value, err := readconfig.SendMessageToSerial(c.client)
 	if err != nil {
 		driverbox.Log().Error("dlt645 client error", zap.Any("dlt645", c.config), zap.Error(err))
@@ -266,7 +321,6 @@ func convToPointExtend(extends config.Point) (*Point, error) {
 	extend := new(Point)
 	extend.Point = extends
 	if err := convutil.Struct(extends, extend); err != nil {
-		driverbox.Log().Error("error dlt645 config", zap.Any("config", extends), zap.Error(err))
 		return nil, err
 	}
 	//未设置，则默认每秒采集一次
@@ -278,6 +332,9 @@ func convToPointExtend(extends config.Point) (*Point, error) {
 
 func (c *connector) createDevice(properties map[string]string) (d *slaveDevice, err error) {
 	address, err := getMeterAddress(properties)
+	if err != nil {
+		return nil, err
+	}
 	d, ok := c.devices[address]
 	if ok {
 		return d, nil
@@ -294,8 +351,8 @@ func (c *connector) createDevice(properties map[string]string) (d *slaveDevice, 
 
 func getMeterAddress(properties map[string]string) (string, error) {
 	address := properties["slaveId"]
-	if len(address) == 0 {
-		return "", errors.New("none address")
+	if strings.TrimSpace(address) == "" {
+		return "", errors.New("missing dlt645 slaveId")
 	}
 	return address, nil
 }
