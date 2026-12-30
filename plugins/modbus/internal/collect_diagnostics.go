@@ -7,7 +7,78 @@ import (
 	"go.uber.org/zap"
 )
 
-const collectLogInterval = 30 * time.Second
+const (
+	collectLogInterval     = 30 * time.Second
+	maxRequestFailureCache = 256
+)
+
+type requestFailureKey struct {
+	operation    string
+	unitID       uint8
+	registerType string
+	address      uint16
+	quantity     uint16
+	closeClient  bool
+}
+
+// Called under the connector mutex. Keep the first failure's field set identical
+// to historical logs; only append summary fields on subsequent warnings.
+func (c *connector) logRequestResult(log *zap.Logger, key requestFailureKey, err error, closeClient bool, now time.Time, requestFields ...zap.Field) {
+	if err == nil {
+		if len(c.requestFailures) > 0 {
+			key.closeClient = false
+			delete(c.requestFailures, key)
+			key.closeClient = true
+			delete(c.requestFailures, key)
+		}
+		return
+	}
+	key.closeClient = closeClient
+	if c.requestFailures == nil {
+		c.requestFailures = make(map[requestFailureKey]*collectFailure)
+	}
+	f, exists := c.requestFailures[key]
+	if !exists {
+		if len(c.requestFailures) >= maxRequestFailureCache {
+			for k, v := range c.requestFailures {
+				if now.Sub(v.lastFailure) >= collectLogInterval {
+					delete(c.requestFailures, k)
+				}
+			}
+		}
+		if len(c.requestFailures) < maxRequestFailureCache {
+			f = &collectFailure{since: now}
+			c.requestFailures[key] = f
+		}
+	}
+	if f != nil && !f.record(err, now) {
+		return
+	}
+	message, action := "modbus request failed, connection kept", "keep"
+	if closeClient {
+		message, action = "modbus client error, will close it", "close"
+	}
+	fields := []zap.Field{
+		zap.String("connectionKey", c.config.ConnectionKey),
+		zap.String("mode", c.config.Mode),
+		zap.String("connectionAddress", c.config.Address),
+		zap.Error(err),
+		zap.String("connectionAction", action),
+	}
+	fields = append(fields, requestFields...)
+	if f != nil && f.total > 1 {
+		fields = append(fields,
+			zap.Uint64("totalFailures", f.total),
+			zap.Uint64("newFailures", f.pending),
+			zap.Duration("failureDuration", now.Sub(f.since)),
+		)
+	}
+	log.Error(message, fields...)
+	if f != nil {
+		f.lastLog = now
+		f.pending = 0
+	}
+}
 
 // Only currently failing/deferred groups occupy state. No goroutine, timer or
 // global sampler is added; unrelated connectors and logger users are independent.
@@ -31,6 +102,54 @@ type collectFailure struct {
 	pending     uint64
 }
 
+func (f *collectFailure) record(err error, now time.Time) bool {
+	message := err.Error()
+	changed := f.err != message
+	f.err = message
+	f.lastFailure = now
+	f.total++
+	f.pending++
+	return f.total == 1 || changed || now.Sub(f.lastLog) >= collectLogInterval
+}
+
+// Called under the connector mutex only for actual Open attempts.
+func (c *connector) logOpenResult(log *zap.Logger, err error, now time.Time) {
+	f := c.openFailure
+	if err == nil && f == nil {
+		return
+	}
+	fields := []zap.Field{
+		zap.String("connectionKey", c.config.ConnectionKey),
+		zap.String("mode", c.config.Mode),
+		zap.String("connectionAddress", c.config.Address),
+	}
+	if err == nil {
+		c.openFailure = nil
+		log.Info("modbus connection recovered", append(fields,
+			zap.Uint64("totalFailures", f.total), zap.Uint64("unreportedFailures", f.pending),
+			zap.Duration("failureDuration", now.Sub(f.since)))...)
+		return
+	}
+	if f == nil {
+		f = &collectFailure{since: now}
+		c.openFailure = f
+	}
+	fields = append(fields, zap.Error(err))
+	log.Debug("modbus connection attempt failed", fields...)
+	if !f.record(err, now) {
+		return
+	}
+	if f.total == 1 {
+		log.Warn("open modbus client error", fields...)
+	} else {
+		log.Warn("modbus connection still failing", append(fields,
+			zap.Uint64("totalFailures", f.total), zap.Uint64("newFailures", f.pending),
+			zap.Duration("failureDuration", now.Sub(f.since)))...)
+	}
+	f.lastLog = now
+	f.pending = 0
+}
+
 func collectGroupFields(key string, group *pointGroup) []zap.Field {
 	return []zap.Field{
 		zap.String("connectionKey", key),
@@ -50,17 +169,11 @@ func (d *collectDiagnostics) readFailed(log *zap.Logger, key string, group *poin
 		d.failures = make(map[*pointGroup]*collectFailure)
 	}
 	f := d.failures[group]
-	first := f == nil
-	if first {
+	if f == nil {
 		f = &collectFailure{since: now}
 		d.failures[group] = f
 	}
-	changed := f.err != err.Error()
-	f.err = err.Error()
-	f.lastFailure = now
-	f.total++
-	f.pending++
-	if first || changed || now.Sub(f.lastLog) >= collectLogInterval {
+	if f.record(err, now) {
 		d.logFailure(log, key, group, f, now)
 	}
 	// Full model/point details are opt-in; never dump connection credentials.

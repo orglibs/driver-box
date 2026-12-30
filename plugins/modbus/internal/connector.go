@@ -122,8 +122,11 @@ func (c *connector) collectOnce(conf *ConnectionConfig) {
 			driverbox.Log().Debug("timer read modbus", zap.Any("group", i), zap.Any("latestTime", group.LatestTime), zap.Any("duration", group.Duration))
 			// The scan already owns the activity read lock. A nested RLock
 			// would wait forever if an update queued a writer between groups.
-			if err := c.sendReadCommand(group); err != nil {
-				c.collectLog.readFailed(driverbox.Log(), conf.ConnectionKey, group, err, time.Now())
+			if openFailed, err := c.readGroup(group); err != nil {
+				// Open failures are already reported once per connection.
+				if !openFailed {
+					c.collectLog.readFailed(driverbox.Log(), conf.ConnectionKey, group, err, time.Now())
+				}
 				//发生读超时，设备可能离线或者当前group点位配置有问题。将当前group的采集时间设置为未来值，跳过数个采集周期
 				if errors.Is(err, modbus.ErrRequestTimedOut) {
 					group.TimeOutCount += 1
@@ -339,8 +342,13 @@ func (c *connector) ensureInterval() {
 }
 
 func (c *connector) sendReadCommand(group *pointGroup) error {
+	_, err := c.readGroup(group)
+	return err
+}
+
+func (c *connector) readGroup(group *pointGroup) (openFailed bool, err error) {
 	if group.Quantity == 0 {
-		return errors.New("read quantity is zero")
+		return false, errors.New("read quantity is zero")
 	}
 
 	//存在写指令，读操作临时避让，同时提升下一次读优先级
@@ -348,7 +356,7 @@ func (c *connector) sendReadCommand(group *pointGroup) error {
 	if c.writeSemaphore.Load() > 0 {
 		c.resetCollectTime(group)
 		c.collectLog.deferRead(group, time.Now())
-		return nil
+		return false, nil
 	}
 
 	connectionKey := ""
@@ -358,15 +366,14 @@ func (c *connector) sendReadCommand(group *pointGroup) error {
 	c.collectLog.readStarted(driverbox.Log(), connectionKey, group, time.Now())
 
 	var values []uint16
-	var err error
 	if c.virtual {
 		values, err = c.mockRead(group.UnitID, string(group.RegisterType), group.Address, group.Quantity)
 	} else {
-		values, err = c.read(group.UnitID, string(group.RegisterType), group.Address, group.Quantity)
+		values, openFailed, err = c.readWithStatus(group.UnitID, string(group.RegisterType), group.Address, group.Quantity)
 	}
 
 	if err != nil {
-		return err
+		return openFailed, err
 	}
 	c.collectLog.readSucceeded(driverbox.Log(), connectionKey, group, time.Now())
 	// 保留本次读取的批次边界；同一从机的点位可能属于多个物模型设备。
@@ -453,7 +460,7 @@ func (c *connector) sendReadCommand(group *pointGroup) error {
 	if len(batches) > 0 {
 		driverbox.Export(batches)
 	}
-	return nil
+	return false, nil
 }
 
 func (c *connector) resetCollectTime(group *pointGroup) {
@@ -595,15 +602,25 @@ func castModbusAddress(i interface{}) (address uint16, err error) {
 	return res, nil
 }
 
-// read 读操作
-// 首次读取失败，将尝试重连 modbus 连接
-func (c *connector) read(slaveId uint8, registerType string, address, quantity uint16) (values []uint16, err error) {
+func (c *connector) read(slaveId uint8, registerType string, address, quantity uint16) ([]uint16, error) {
+	values, _, err := c.readWithStatus(slaveId, registerType, address, quantity)
+	return values, err
+}
+
+// Report the failure stage separately so callers still receive the original error.
+func (c *connector) readWithStatus(slaveId uint8, registerType string, address, quantity uint16) (values []uint16, openFailed bool, err error) {
 	err = c.openModbusClient()
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	defer func() {
-		c.closeModbusClient(err,
+		c.closeModbusClientWithKey(err, requestFailureKey{
+			operation:    "read",
+			unitID:       slaveId,
+			registerType: strings.ToUpper(registerType),
+			address:      address,
+			quantity:     quantity,
+		},
 			zap.String("operation", "read"),
 			zap.Uint8("unitID", slaveId),
 			zap.String("registerType", strings.ToUpper(registerType)),
@@ -611,20 +628,20 @@ func (c *connector) read(slaveId uint8, registerType string, address, quantity u
 			zap.Uint16("quantity", quantity))
 	}()
 	if err = c.client.SetUnitId(slaveId); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	c.ensureInterval()
 	switch strings.ToUpper(registerType) {
 	case string(Coil):
 		responseData, err := c.client.ReadCoils(address, quantity)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		values = boolSliceToUint16(responseData)
 	case string(DiscreteInput):
 		responseData, err := c.client.ReadDiscreteInputs(address, quantity)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		values = boolSliceToUint16(responseData)
 	case string(InputRegister):
@@ -632,7 +649,7 @@ func (c *connector) read(slaveId uint8, registerType string, address, quantity u
 	case string(HoldingRegister):
 		values, err = c.client.ReadRegisters(address, quantity, modbus.HOLDING_REGISTER)
 	default:
-		return nil, fmt.Errorf("unsupported register type %v", registerType)
+		return nil, false, fmt.Errorf("unsupported register type %v", registerType)
 	}
 	return
 }
@@ -648,12 +665,9 @@ func (c *connector) openModbusClient() error {
 		return nil
 	}
 	err := c.client.Open()
+	c.logOpenResult(modbusLog(), err, time.Now())
 	if err != nil {
 		c.mutex.Unlock()
-		driverbox.Log().Error("open modbus client error",
-			zap.String("connectionKey", c.config.ConnectionKey),
-			zap.String("mode", c.config.Mode),
-			zap.String("connectionAddress", c.config.Address), zap.Error(err))
 	} else {
 		c.keepAlive = true
 	}
@@ -661,25 +675,15 @@ func (c *connector) openModbusClient() error {
 }
 
 func (c *connector) closeModbusClient(e error, requestFields ...zap.Field) {
+	c.closeModbusClientWithKey(e, requestFailureKey{}, requestFields...)
+}
+
+func (c *connector) closeModbusClientWithKey(e error, key requestFailureKey, requestFields ...zap.Field) {
 	defer func() {
 		c.mutex.Unlock()
 	}()
 	closeClient := shouldCloseModbusClient(e)
-	if e != nil {
-		message, action := "modbus request failed, connection kept", "keep"
-		if closeClient {
-			message, action = "modbus client error, will close it", "close"
-		}
-		fields := []zap.Field{
-			zap.String("connectionKey", c.config.ConnectionKey),
-			zap.String("mode", c.config.Mode),
-			zap.String("connectionAddress", c.config.Address),
-			zap.Error(e),
-			zap.String("connectionAction", action),
-		}
-		fields = append(fields, requestFields...)
-		driverbox.Log().Error(message, fields...)
-	}
+	c.logRequestResult(modbusLog(), key, e, closeClient, time.Now(), requestFields...)
 	if closeClient {
 		c.keepAlive = false
 		_ = c.client.Close()
@@ -742,7 +746,13 @@ func (c *connector) write(wv *writeValue) (err error) {
 		return err
 	}
 	defer func() {
-		c.closeModbusClient(err,
+		c.closeModbusClientWithKey(err, requestFailureKey{
+			operation:    "write",
+			unitID:       slaveID,
+			registerType: string(registerType),
+			address:      address,
+			quantity:     uint16(len(values)),
+		},
 			zap.String("operation", "write"),
 			zap.Uint8("unitID", slaveID),
 			zap.String("registerType", string(registerType)),

@@ -76,7 +76,9 @@ type connector struct {
 
 	writeEncodeMu sync.Mutex
 
-	collectLog collectDiagnostics
+	openFailure     *collectFailure                       // protected by mutex, shared by reads and writes
+	requestFailures map[requestFailureKey]*collectFailure // protected by mutex
+	collectLog      collectDiagnostics
 }
 
 // Initialize 插件初始化

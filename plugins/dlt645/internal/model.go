@@ -45,7 +45,8 @@ type slaveDevice struct {
 	// 通讯设备，采集点位可以对应多个物模型设备
 	address string
 	//分组
-	pointGroup []*pointGroup
+	pointGroup        []*pointGroup
+	warnedNoReadPoint bool
 }
 
 type pointGroup struct {

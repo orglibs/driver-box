@@ -87,6 +87,105 @@ func newConnector(p *Plugin, cf *ConnectionConfig) (*connector, error) {
 	return conn, err
 }
 
+const dlt645LogInterval = 30 * time.Second
+
+type dlt645LogFailure struct {
+	since   time.Time
+	lastLog time.Time
+	err     string
+	total   uint64
+	pending uint64
+}
+
+func (f *dlt645LogFailure) record(err error, now time.Time) bool {
+	msg := err.Error()
+	changed := f.err != msg
+	f.err = msg
+	f.total++
+	f.pending++
+	return f.total == 1 || changed || now.Sub(f.lastLog) >= dlt645LogInterval
+}
+
+func (c *connector) logOpenRetry(log *zap.Logger, key string, err error, now time.Time) {
+	f := c.openFailure
+	if err == nil {
+		if f != nil {
+			c.openFailure = nil
+			log.Info("dlt645 port recovered",
+				zap.String("connection", key),
+				zap.Uint64("totalFailures", f.total),
+				zap.Uint64("unreportedFailures", f.pending),
+				zap.Duration("failureDuration", now.Sub(f.since)),
+			)
+		}
+		return
+	}
+	if f == nil {
+		f = &dlt645LogFailure{since: now}
+		c.openFailure = f
+	}
+	if !f.record(err, now) {
+		return
+	}
+	fields := []zap.Field{zap.String("connection", key), zap.Error(err)}
+	if f.total > 1 {
+		fields = append(fields,
+			zap.Uint64("totalFailures", f.total),
+			zap.Uint64("newFailures", f.pending),
+			zap.Duration("failureDuration", now.Sub(f.since)),
+		)
+	}
+	log.Warn("retry dlt645 port open", fields...)
+	f.lastLog = now
+	f.pending = 0
+}
+
+func (c *connector) logReadResult(log *zap.Logger, key string, group *pointGroup, err error, now time.Time) {
+	if err == nil {
+		if f := c.readFailures[group]; f != nil {
+			log.Info("dlt645 read recovered",
+				zap.String("connectionKey", key),
+				zap.String("slaveId", group.SlaveId),
+				zap.String("dataMaker", group.DataMaker),
+				zap.Int("pointCount", len(group.Points)),
+				zap.Uint64("totalFailures", f.total),
+				zap.Uint64("unreportedFailures", f.pending),
+				zap.Duration("failureDuration", now.Sub(f.since)),
+			)
+			delete(c.readFailures, group)
+		}
+		return
+	}
+	if c.readFailures == nil {
+		c.readFailures = make(map[*pointGroup]*dlt645LogFailure)
+	}
+	f := c.readFailures[group]
+	if f == nil {
+		f = &dlt645LogFailure{since: now}
+		c.readFailures[group] = f
+	}
+	if !f.record(err, now) {
+		return
+	}
+	fields := []zap.Field{
+		zap.String("connectionKey", key),
+		zap.String("slaveId", group.SlaveId),
+		zap.String("dataMaker", group.DataMaker),
+		zap.Int("pointCount", len(group.Points)),
+		zap.Error(err),
+	}
+	if f.total > 1 {
+		fields = append(fields,
+			zap.Uint64("totalFailures", f.total),
+			zap.Uint64("newFailures", f.pending),
+			zap.Duration("failureDuration", now.Sub(f.since)),
+		)
+	}
+	log.Error("dlt645 read error", fields...)
+	f.lastLog = now
+	f.pending = 0
+}
+
 func (c *connector) initCollectTask(conf *ConnectionConfig) (*crontab.Future, error) {
 	if !conf.Enable {
 		driverbox.Log().Warn("dlt645 connection is disabled, ignore collect task", zap.String("key", c.config.ConnectionKey))
@@ -104,60 +203,68 @@ func (c *connector) initCollectTask(conf *ConnectionConfig) (*crontab.Future, er
 
 	//注册定时采集任务
 	return driverbox.AddFunc(scanInterval.String(), func() {
-		if c.liveReady != nil && !c.liveReady.Load() {
+		c.collectOnce(conf)
+	})
+}
+
+func (c *connector) collectOnce(conf *ConnectionConfig) {
+	if c.liveReady != nil && !c.liveReady.Load() {
+		return
+	}
+	c.activity.Lock()
+	defer c.activity.Unlock()
+	if c.closed.Load() {
+		return
+	}
+	if c.needsRestore() {
+		err := c.start()
+		c.logOpenRetry(driverbox.Log(), conf.ConnectionKey, err, time.Now())
+		if err != nil {
 			return
 		}
-		c.activity.Lock()
-		defer c.activity.Unlock()
-		if c.closed.Load() {
-			return
-		}
-		if c.needsRestore() {
-			if err := c.start(); err != nil {
-				driverbox.Log().Error("retry dlt645 port open", zap.String("connection", conf.ConnectionKey), zap.Error(err))
-				return
-			}
-		}
-		//遍历所有通讯设备
-		for unitID, device := range c.devices {
-			if len(device.pointGroup) == 0 {
+	}
+	//遍历所有通讯设备
+	for unitID, device := range c.devices {
+		if len(device.pointGroup) == 0 {
+			if !device.warnedNoReadPoint {
 				driverbox.Log().Warn("device has none read point", zap.String("slaveId", unitID))
+				device.warnedNoReadPoint = true
+			}
+			continue
+		}
+		//批量遍历通讯设备下的点位，并将结果关联至物模型设备
+		for i, group := range device.pointGroup {
+			if c.closed.Load() {
+				driverbox.Log().Warn("dlt645 connection is closed, ignore collect task!", zap.String("key", c.config.ConnectionKey))
+				break
+			}
+
+			//采集时间未到
+			if group.LatestTime.Add(group.Duration).After(time.Now()) {
 				continue
 			}
-			//批量遍历通讯设备下的点位，并将结果关联至物模型设备
-			for i, group := range device.pointGroup {
-				if c.closed.Load() {
-					driverbox.Log().Warn("dlt645 connection is closed, ignore collect task!", zap.String("key", c.config.ConnectionKey))
-					break
-				}
 
-				//采集时间未到
-				if group.LatestTime.Add(group.Duration).After(time.Now()) {
-					continue
-				}
-
-				driverbox.Log().Debug("timer read dlt645", zap.Any("group", i), zap.Any("latestTime", group.LatestTime), zap.Any("duration", group.Duration))
-				bac := command{
-					Mode:  plugin.ReadMode,
-					Value: group,
-				}
-				if err := c.Send(bac); err != nil {
-					driverbox.Log().Error("read error", zap.Any("connection", conf), zap.Any("group", group), zap.Error(err))
-					//通讯失败，触发离线
-					devices := make(map[string]interface{})
-					for _, point := range group.Points {
-						if devices[point.DeviceId] != nil {
-							continue
-						}
-						devices[point.DeviceId] = point.Name
-						_ = driverbox.Shadow().MayBeOffline(point.DeviceId)
-					}
-				}
-				group.LatestTime = time.Now()
+			driverbox.Log().Debug("timer read dlt645", zap.Any("group", i), zap.Any("latestTime", group.LatestTime), zap.Any("duration", group.Duration))
+			bac := command{
+				Mode:  plugin.ReadMode,
+				Value: group,
 			}
-
+			err := c.Send(bac)
+			c.logReadResult(driverbox.Log(), conf.ConnectionKey, group, err, time.Now())
+			if err != nil {
+				//通讯失败，触发离线
+				devices := make(map[string]interface{})
+				for _, point := range group.Points {
+					if devices[point.DeviceId] != nil {
+						continue
+					}
+					devices[point.DeviceId] = point.Name
+					_ = driverbox.Shadow().MayBeOffline(point.DeviceId)
+				}
+			}
+			group.LatestTime = time.Now()
 		}
-	})
+	}
 }
 
 // 普通启动保留所有能解析的点位。热更新调用方检查返回值，拒绝不完整的分组。
@@ -305,11 +412,7 @@ func (c *connector) sendWriteCommand() error {
 // 首次读取失败，将尝试重连 dlt645 连接
 func (c *connector) read(address, dataMaker string) (values float64, err error) {
 	readconfig := &dlt.Dlt645ConfigClient{MeterNumber: address, DataMarker: dataMaker}
-	value, err := readconfig.SendMessageToSerial(c.client)
-	if err != nil {
-		driverbox.Log().Error("dlt645 client error", zap.Any("dlt645", c.config), zap.Error(err))
-	}
-	return value, err
+	return readconfig.SendMessageToSerial(c.client)
 }
 
 // write 写操作

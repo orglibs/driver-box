@@ -43,6 +43,8 @@ type connector struct {
 	closed         atomic.Bool     //当前连接是否已关闭
 	liveReady      *atomic.Bool
 	virtual        bool //是否虚拟链接
+	openFailure    *dlt645LogFailure
+	readFailures   map[*pointGroup]*dlt645LogFailure
 }
 
 // Initialize 插件初始化

@@ -1,6 +1,6 @@
 # Modbus 连接复用与错误日志
 
-状态：已应用到当前源码。补丁基线为 driver-box v2.2.2；本次未调整网关依赖或运行程序。
+连接复用补丁基线为 driver-box v2.2.2。打开失败日志限频基于 v2.2.12，尚未发布。
 
 ## 连接策略
 
@@ -20,6 +20,23 @@ EOF、网络读写错误、超时、CRC/短帧、站号/事务号错误、协议
 审查补充了挂载真实采集任务的并发关闭测试，复现调度器 `Future.Disable` 启停标志的数据竞争；已改为原子读取及交换，保证并发停用操作仅执行一次。不调整任务周期或请求分类策略。
 不修改 reverse_tcp 连接器，不增加配置或依赖。
 
+## 打开连接失败
+
+普通连接器的采集、主动读和写共用同一份连接故障计数。每个连接独立计数，每次实际调用 `Open` 失败计一次。
+
+| 事件 | 日志 |
+| --- | --- |
+| 首次失败 | WARN `open modbus client error` |
+| 相同错误持续 | 距上次 WARN 满 30 秒后的下一次失败输出 WARN `modbus connection still failing` |
+| 错误文本变化 | 立即输出 WARN `modbus connection still failing`，重新计算 30 秒窗口 |
+| 故障后首次打开成功 | INFO `modbus connection recovered`，清空计数。此时寄存器读写仍可能失败 |
+| 每次打开失败 | DEBUG `modbus connection attempt failed`，便于逐次排查 |
+
+汇总与恢复日志包含连续失败总次数 `totalFailures` 和自首次失败起的时长 `failureDuration`。
+汇总时的 `newFailures` 包含上次 WARN 后的所有失败，恢复时的 `unreportedFailures` 表示尚未汇总的次数。
+没有连接尝试时不额外打印摘要。采集分组不再重复记录打开失败，原有重试、超时退避和离线判定保持不变。
+依赖 ERROR 级别监控连接失败的告警规则需同步覆盖上述两条 WARN。
+
 ## 日志字段
 
 打开失败日志 `open modbus client error` 和请求失败日志均补充连接标识，打开失败不再输出整个配置对象。
@@ -34,6 +51,7 @@ EOF、网络读写错误、超时、CRC/短帧、站号/事务号错误、协议
 
 请求失败保留连接时输出 ERROR `modbus request failed, connection kept`；
 需要关闭时输出 ERROR `modbus client error, will close it`。成功路径不增加日志。
+相同 `(operation, unitID, registerType, address, quantity, connectionAction)` 的重复错误按 30 秒限频：首次保留原有字段，错误文本变化或距上次输出满 30 秒时追加 `totalFailures`、`newFailures` 和 `failureDuration`；该请求随后成功时静默清空记录。
 已打开连接的读写请求失败日志还包含 `operation`（read/write）、`unitID`、`registerType`、`address`、`quantity`。
 `address` 为实际传给客户端的零基地址，不是设备手册的 4xxxx 编号；
 `quantity` 按寄存器表类型表示寄存器数或线圈/离散输入位数。

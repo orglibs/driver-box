@@ -420,15 +420,47 @@ func modbusLog() *zap.Logger {
 
 func (rc *reverseConnector) acceptLoop() {
 	modbusLog().Info("modbus reverse server started listening", zap.String("address", rc.config.Address))
+	var tempDelay time.Duration
+	var acceptFail *collectFailure
 	for {
 		conn, err := rc.listener.Accept()
 		if err != nil {
 			if rc.closed.Load() {
 				return
 			}
-			modbusLog().Warn("modbus reverse accept error", zap.Error(err))
+			if tempDelay == 0 {
+				tempDelay = 5 * time.Millisecond
+			} else {
+				tempDelay *= 2
+			}
+			if maxDelay := time.Second; tempDelay > maxDelay {
+				tempDelay = maxDelay
+			}
+			now := time.Now()
+			if acceptFail == nil {
+				acceptFail = &collectFailure{since: now}
+			}
+			if acceptFail.record(err, now) {
+				fields := []zap.Field{zap.Error(err), zap.Duration("retryDelay", tempDelay)}
+				if acceptFail.total > 1 {
+					fields = append(fields,
+						zap.Uint64("totalFailures", acceptFail.total),
+						zap.Uint64("newFailures", acceptFail.pending),
+						zap.Duration("failureDuration", now.Sub(acceptFail.since)),
+					)
+				}
+				modbusLog().Warn("modbus reverse accept error", fields...)
+				acceptFail.lastLog = now
+				acceptFail.pending = 0
+			}
+			time.Sleep(tempDelay)
+			if rc.closed.Load() {
+				return
+			}
 			continue
 		}
+		tempDelay = 0
+		acceptFail = nil
 		modbusLog().Info("modbus reverse client connected", zap.String("remoteAddr", conn.RemoteAddr().String()))
 		if !rc.trackPendingConn(conn) {
 			_ = conn.Close()
@@ -892,10 +924,12 @@ func (rc *reverseConnector) initCollectTask() (*crontab.Future, error) {
 				err := rc.sendReadCommand(session, devId, bac)
 				group.LatestTime = time.Now()
 				if err != nil {
-					modbusLog().Error("modbus reverse read error",
-						zap.String("deviceId", devId),
-						zap.Any("group", group),
-						zap.Error(err))
+					key := ""
+					if rc.config != nil {
+						key = rc.config.ConnectionKey
+					}
+					fields := append(collectGroupFields(key, group), zap.String("deviceId", devId), zap.Error(err))
+					modbusLog().Error("modbus reverse read error", fields...)
 					group.TimeOutCount++
 					rc.updateCollectStatus(devId, session, false)
 					if session.closed.Load() {

@@ -6,9 +6,6 @@ import (
 	"io"
 	"strings"
 	"time"
-
-	"github.com/orglibs/driver-box/v2/driverbox"
-	"go.uber.org/zap"
 )
 
 const (
@@ -121,7 +118,7 @@ func (dlt *Dlt645ClientProvider) SendRawFrame(request string) (response float64,
 	_, err = dlt.port.Write(serialMessage)
 	if err != nil {
 		_ = dlt.close()
-		driverbox.Log().Error("dlt645 write port failed", zap.Error(err))
+		dlt.Debug("dlt645 write port failed: %v", err)
 		return 0, err
 	}
 
