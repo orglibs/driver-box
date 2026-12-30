@@ -135,6 +135,7 @@ var instance *cache
 var once = &sync.Once{}
 
 type cache struct {
+	liveMu sync.Mutex // protect the validation-to-publication interval across live updates
 	//各协议插件的配置缓存
 	plugins map[string]cachePlugin
 	//设备缓存

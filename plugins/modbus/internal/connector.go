@@ -72,7 +72,13 @@ func (c *connector) initCollectTask(conf *ConnectionConfig) (*crontab.Future, er
 	}
 
 	//注册定时采集任务
-	return driverbox.AddFunc(scanInterval.String(), func() { c.collectOnce(conf) })
+	return driverbox.AddFunc(scanInterval.String(), func() {
+		c.activity.RLock()
+		defer c.activity.RUnlock()
+		if !c.close.Load() && (c.liveReady == nil || c.liveReady.Load()) {
+			c.collectOnce(conf)
+		}
+	})
 }
 
 // collectOnce preserves the scheduler's read/backoff decisions; diagnostics are
@@ -114,11 +120,9 @@ func (c *connector) collectOnce(conf *ConnectionConfig) {
 			}
 
 			driverbox.Log().Debug("timer read modbus", zap.Any("group", i), zap.Any("latestTime", group.LatestTime), zap.Any("duration", group.Duration))
-			bac := command{
-				Mode:  plugin.ReadMode,
-				Value: group,
-			}
-			if err := c.Send(bac); err != nil {
+			// The scan already owns the activity read lock. A nested RLock
+			// would wait forever if an update queued a writer between groups.
+			if err := c.sendReadCommand(group); err != nil {
 				c.collectLog.readFailed(driverbox.Log(), conf.ConnectionKey, group, err, time.Now())
 				//发生读超时，设备可能离线或者当前group点位配置有问题。将当前group的采集时间设置为未来值，跳过数个采集周期
 				if errors.Is(err, modbus.ErrRequestTimedOut) {
@@ -250,16 +254,40 @@ func (c *connector) createPointGroup(conf *ConnectionConfig, model config.Device
 
 }
 
+// An export callback may re-enter a connector while an update waits for
+// the original read to finish. Reject that request instead of waiting on it.
+func (c *connector) beginActivity() error {
+	if !c.activity.TryRLock() {
+		return errConnectionUpdating
+	}
+	if c.close.Load() {
+		c.activity.RUnlock()
+		return errors.New("connection closed")
+	}
+	if c.liveReady != nil && !c.liveReady.Load() {
+		c.activity.RUnlock()
+		return errConnectionUpdating
+	}
+	return nil
+}
+
 // Send 发送数据
 func (c *connector) Send(data interface{}) (err error) {
 	cmd := data.(command)
+	if cmd.Mode == plugin.WriteMode {
+		// Encode keeps the write lock until Send, even if this route retires.
+		defer c.writeEncodeMu.Unlock()
+	}
+	if err := c.beginActivity(); err != nil {
+		return err
+	}
+	defer c.activity.RUnlock()
 	switch cmd.Mode {
 	// 读
 	case plugin.ReadMode:
 		group := cmd.Value.(*pointGroup)
 		err = c.sendReadCommand(group)
 	case plugin.WriteMode:
-		defer c.writeEncodeMu.Unlock()
 		values := cmd.Value.([]*writeValue)
 		for _, value := range values {
 			// fix: 修复错误信息可能会被覆盖问题，当前版本仅返回最后一次执行错误信息

@@ -91,6 +91,12 @@ func (c *connector) Encode(deviceId string, mode plugin.EncodeMode, values ...pl
 
 func (c *connector) batchWriteEncode(deviceId string, points []plugin.PointData) ([]*writeValue, error) {
 	c.writeEncodeMu.Lock()
+	// Bit-field encoding reads the register before constructing the write.
+	// Encode releases writeEncodeMu on errors, Send releases it on success.
+	if err := c.beginActivity(); err != nil {
+		return nil, err
+	}
+	defer c.activity.RUnlock()
 
 	values := make([]*writeValue, 0)
 	for _, p := range points {

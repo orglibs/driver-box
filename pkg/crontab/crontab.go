@@ -45,34 +45,41 @@ func Instance() Crontab {
 }
 
 type Future struct {
+	owner *crontab
 	//外部传入的定时任务函数
 	function func()
 	//定时器
 	ticker *time.Ticker
+	done   chan struct{}
 	cronId cron.EntryID
 	//是否启用
 	enable atomic.Bool
 }
 type crontab struct {
+	mu      sync.Mutex
 	futures []*Future
 	c       *cron.Cron
 }
 
 func (c *crontab) Clear() {
-	if len(c.futures) > 0 {
-		for i, _ := range c.futures {
-			c.futures[i].Disable()
-		}
-		c.futures = make([]*Future, 0)
+	c.mu.Lock()
+	old := c.futures
+	c.futures = nil
+	c.mu.Unlock()
+	for _, f := range old {
+		f.Disable()
 	}
 }
 
 func (c *crontab) AddFunc(s string, f func()) (*Future, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	d, err := time.ParseDuration(s)
 	if err == nil {
-		function := &Future{
+		function := &Future{owner: c,
 			function: f,
 			ticker:   time.NewTicker(d),
+			done:     make(chan struct{}),
 		}
 		function.enable.Store(true)
 		c.futures = append(c.futures, function)
@@ -84,7 +91,7 @@ func (c *crontab) AddFunc(s string, f func()) (*Future, error) {
 	if err != nil {
 		return &Future{}, err
 	}
-	function := &Future{
+	function := &Future{owner: c,
 		function: f,
 		cronId:   cronId,
 	}
@@ -94,22 +101,43 @@ func (c *crontab) AddFunc(s string, f func()) (*Future, error) {
 }
 
 func (f *Future) run() {
-	for range f.ticker.C {
-		if !f.enable.Load() {
-			f.ticker.Stop()
-			break
+	defer f.ticker.Stop()
+	for {
+		select {
+		case <-f.done:
+			return
+		case <-f.ticker.C:
+			if !f.enable.Load() {
+				return
+			}
+			f.function()
 		}
-		f.function()
 	}
 }
 func (f *Future) Disable() {
 	if !f.enable.Swap(false) {
 		return
 	}
-	if f.ticker != nil {
-		f.ticker.Reset(1)
+	if c := f.owner; c != nil {
+		c.mu.Lock()
+		for i, item := range c.futures {
+			if item == f {
+				last := len(c.futures) - 1
+				c.futures[i] = c.futures[last]
+				c.futures[last] = nil
+				c.futures = c.futures[:last]
+				break
+			}
+		}
+		c.mu.Unlock()
 	}
-	if f.cronId != 0 {
-		instance.c.Remove(f.cronId)
+	if f.done != nil {
+		close(f.done)
+	}
+	if f.ticker != nil {
+		f.ticker.Stop()
+	}
+	if f.cronId != 0 && f.owner != nil {
+		f.owner.c.Remove(f.cronId)
 	}
 }

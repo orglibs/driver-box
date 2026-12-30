@@ -25,6 +25,9 @@ type closeableConnector interface {
 
 // Plugin 驱动插件
 type Plugin struct {
+	updateMu sync.Mutex // serialize initialization, live commits and shutdown
+	poolMu   sync.RWMutex
+	changing map[string]bool               // affected routes stay unavailable until the host publishes
 	connPool map[string]closeableConnector // 连接器
 	config   config.DeviceConfig
 }
@@ -47,9 +50,11 @@ var _ modbusClient = (*modbus.ModbusClient)(nil)
 
 // connector 连接器
 type connector struct {
-	config *ConnectionConfig
-	plugin *Plugin
-	client modbusClient
+	activity  sync.RWMutex
+	liveReady *atomic.Bool
+	config    *ConnectionConfig
+	plugin    *Plugin
+	client    modbusClient
 	//串口保持打开状态
 	keepAlive    bool
 	latestIoTime time.Time // 最近一次执行IO的时间
@@ -76,15 +81,16 @@ type connector struct {
 
 // Initialize 插件初始化
 func (p *Plugin) Initialize(c config.DeviceConfig) {
+	p.updateMu.Lock()
+	defer p.updateMu.Unlock()
 	p.config = c
 	//初始化连接池
 	p.initNetworks(c)
-
 }
 
 // 初始化Modbus连接池
 func (p *Plugin) initNetworks(config config.DeviceConfig) {
-	p.connPool = make(map[string]closeableConnector)
+	pool := make(map[string]closeableConnector)
 	//某个连接配置有问题，不影响其他连接的建立
 	for key, connConfig := range config.Connections {
 		connectionConfig := new(ConnectionConfig)
@@ -138,7 +144,7 @@ func (p *Plugin) initNetworks(config config.DeviceConfig) {
 				rc.Close()
 				continue
 			}
-			p.connPool[key] = rc
+			pool[key] = rc
 			rc.Start()
 			continue
 		}
@@ -188,19 +194,27 @@ func (p *Plugin) initNetworks(config config.DeviceConfig) {
 
 		//启动采集任务
 		conn.collectTask, err = conn.initCollectTask(connectionConfig)
-		p.connPool[key] = conn
+		pool[key] = conn
 		if err != nil {
 			driverbox.Log().Error("init connector collect task error", zap.String("connectionKey", key), zap.Error(err))
 		}
 	}
+	p.poolMu.Lock()
+	p.connPool = pool
+	p.poolMu.Unlock()
 }
 
 // Connector 连接器
 func (p *Plugin) Connector(deviceId string) (conn plugin.Connector, err error) {
+	p.poolMu.RLock()
+	defer p.poolMu.RUnlock()
 	// 获取连接key
 	device, ok := driverbox.CoreCache().GetDevice(deviceId)
 	if !ok {
 		return nil, errors.New("not found device connection key")
+	}
+	if p.changing[device.ConnectionKey] {
+		return nil, errConnectionUpdating
 	}
 	c, ok := p.connPool[device.ConnectionKey]
 	if !ok {
@@ -212,7 +226,13 @@ func (p *Plugin) Connector(deviceId string) (conn plugin.Connector, err error) {
 
 // Destroy 销毁驱动插件
 func (p *Plugin) Destroy() error {
-	for _, conn := range p.connPool {
+	p.updateMu.Lock()
+	defer p.updateMu.Unlock()
+	p.poolMu.Lock()
+	old := p.connPool
+	p.connPool = nil
+	p.poolMu.Unlock()
+	for _, conn := range old {
 		conn.Close()
 	}
 	if ls != nil {
