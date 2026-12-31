@@ -133,8 +133,9 @@ type pointGroup struct {
 
 // Connector#Send接入入参
 type command struct {
-	Mode  plugin.EncodeMode // 模式
-	Value interface{}
+	reverseVersion uint64            // Reverse TCP configuration used by Encode.
+	Mode           plugin.EncodeMode // 模式
+	Value          interface{}
 }
 
 // 写操作时 command的value类型

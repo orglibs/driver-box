@@ -13,6 +13,7 @@ type device struct {
 	modelName       string                         // 设备模型名称
 	points          map[string]*shadow.DevicePoint // 设备点位列表
 	online          bool                           // 在线状态
+	statusKnown     bool                           // 区分新建影子的初始离线和实际收到的离线状态
 	ttl             time.Duration                  // 设备离线阈值，超过该时长没有收到数据视为离线
 	disconnectTimes int                            // 连续采集失败次数，超过60秒且至少3次判定离线
 	updatedAt       time.Time                      // 最后一次真实采样时间
@@ -170,6 +171,7 @@ func (d *device) updateOnlineState(online, newConnection bool) bool {
 		d.disconnectTimes = 0
 	}
 	d.online = online
+	d.statusKnown = true
 	return changed
 }
 

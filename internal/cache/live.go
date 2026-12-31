@@ -21,6 +21,10 @@ type stagedConnectionUpdater interface {
 	PrepareConnections(config.DeviceConfig, []string) (commitAndSwap func(), activate func(), abort func(), err error)
 }
 
+type liveShadowRestorer interface {
+	RestoreLiveShadow()
+}
+
 type compiledPluginUpdate struct {
 	name     string
 	cfg      config.DeviceConfig
@@ -159,6 +163,9 @@ func (c *cache) UpdateConnections(cfg config.DeviceConfig, keys []string, commit
 	}
 	return u.plugin.UpdateConnections(u.cfg, u.keys, commit, func() {
 		c.applyCompiled(u)
+		if restorer, ok := u.plugin.(liveShadowRestorer); ok {
+			restorer.RestoreLiveShadow()
+		}
 		publish()
 	})
 }
@@ -249,6 +256,11 @@ func (c *cache) UpdatePluginConnections(configs []config.DeviceConfig, keys [][]
 		s.commitAndSwap()
 	}
 	c.applyCompiled(compiled...)
+	for _, u := range compiled {
+		if restorer, ok := u.plugin.(liveShadowRestorer); ok {
+			restorer.RestoreLiveShadow()
+		}
+	}
 	// Commit and cache publication are irreversible. Activate the swapped
 	// routes on both normal return and panic, before releasing liveMu.
 	defer func() {

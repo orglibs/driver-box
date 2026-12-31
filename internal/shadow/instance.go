@@ -178,6 +178,33 @@ func (d *deviceShadow) IsOnline(id string) (online bool, err error) {
 	return false, ErrUnknownDevice
 }
 
+// PreserveConnection returns a one-shot restore operation for a live reload.
+// Only a replacement Shadow inherits connection health. Never copy point
+// values, emit another online event, or restart the offline-check window.
+func (d *deviceShadow) PreserveConnection(id string) func() {
+	d.mutex.RLock()
+	old := d.devices[id]
+	d.mutex.RUnlock()
+	return func() {
+		d.mutex.Lock()
+		defer d.mutex.Unlock()
+		next := d.devices[id]
+		if old == nil || next == nil || next == old {
+			return
+		}
+		old.mutex.RLock()
+		defer old.mutex.RUnlock()
+		next.mutex.Lock()
+		defer next.mutex.Unlock()
+		if old.online && !next.statusKnown {
+			next.statusKnown = true
+			next.online = true
+			next.onlineSince = old.offlineBaseline()
+			next.disconnectTimes = old.disconnectTimes
+		}
+	}
+}
+
 func (d *deviceShadow) SetOnline(id string) error {
 	return d.setOnline(id, false)
 }

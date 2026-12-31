@@ -24,11 +24,12 @@ type closeableConnector interface {
 
 // Plugin 驱动插件
 type Plugin struct {
-	updateMu sync.Mutex // serialize initialization, live commits and shutdown
-	poolMu   sync.RWMutex
-	changing map[string]bool               // affected routes stay unavailable until the host publishes
-	connPool map[string]closeableConnector // 连接器
-	config   config.DeviceConfig
+	updateMu             sync.Mutex // serialize initialization, live commits and shutdown
+	pendingShadowRestore func()     // guarded by updateMu; runs right after cache replaces Shadow, before host publish
+	poolMu               sync.RWMutex
+	changing             map[string]bool               // affected routes stay unavailable until the host publishes
+	connPool             map[string]closeableConnector // 连接器
+	config               config.DeviceConfig
 }
 
 // modbusClient keeps external I/O replaceable without replacing connector policy.

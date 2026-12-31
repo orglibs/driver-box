@@ -11,6 +11,7 @@ import (
 
 	"github.com/orglibs/driver-box/v2/driverbox"
 	"github.com/orglibs/driver-box/v2/driverbox/plugin"
+	liveCache "github.com/orglibs/driver-box/v2/internal/cache"
 	"github.com/orglibs/driver-box/v2/internal/testutil/exporttest"
 	"github.com/orglibs/driver-box/v2/pkg/config"
 	"github.com/orglibs/driver-box/v2/pkg/luautil"
@@ -425,14 +426,31 @@ func TestReverseUpdateConnectionsLiveReloadAndIsolation(t *testing.T) {
 		t.Fatal("failed conflict update disturbed existing reverse connectors")
 	}
 
-	// Reload revA on the SAME port with an updated point address; revB must remain untouched.
+	// 1. Model-only change on revA (same connection config): keeps listener and clientA session alive in place.
 	cfg.DeviceModels[0].DevicePoints = []config.Point{writeOnlyTestPoint("p1", 10, "R")}
 	if err := p.UpdateConnections(cfg, []string{"revA"}, accept, noop); err != nil {
-		t.Fatalf("same-port revA reload: %v", err)
+		t.Fatalf("in-place revA model reload: %v", err)
+	}
+	if p.connPool["revA"] != oldA || oldA.closed.Load() || p.connPool["revB"] != oldB || oldB.closed.Load() {
+		t.Fatal("model-only reverse reload unexpectedly restarted revA or disturbed revB")
+	}
+	if _, online := oldA.getSession("devA"); !online {
+		t.Fatal("in-place model reload dropped live revA session")
+	}
+	if groups := oldA.devicePointGroups["devA"]; len(groups) != 1 || groups[0].Address != 10 {
+		t.Fatalf("in-place model reload did not update point groups: %+v", groups)
+	}
+
+	// 2. Connection-level config change on revA (same port, timeout changed): restarts only revA listener.
+	updatedRevA := reverseConnMap(addrA)
+	updatedRevA["timeout"] = 2000
+	cfg.Connections["revA"] = updatedRevA
+	if err := p.UpdateConnections(cfg, []string{"revA"}, accept, noop); err != nil {
+		t.Fatalf("same-port revA connection reload: %v", err)
 	}
 	newA := p.connPool["revA"].(*reverseConnector)
 	if !oldA.closed.Load() || newA == oldA || p.connPool["revB"] != oldB || oldB.closed.Load() {
-		t.Fatal("same-port reverse reload did not isolate revA from revB")
+		t.Fatal("same-port reverse connection reload did not isolate revA from revB")
 	}
 	// Old clientA connection should be closed by oldA.Close().
 	_ = clientA.SetReadDeadline(time.Now().Add(time.Second))
@@ -633,4 +651,328 @@ func TestReverseAddressValidationAndConflictNormalization(t *testing.T) {
 		t.Fatalf("dial trimmed reverse listener: %v", err)
 	}
 	_ = conn.Close()
+}
+
+func TestReverseInPlaceModelAndDeviceHotSwap(t *testing.T) {
+	p := &Plugin{connPool: map[string]closeableConnector{}}
+	defer p.Destroy()
+
+	addr := reserveReverseTestAddr(t)
+	connCfg := func() map[string]interface{} {
+		return map[string]interface{}{
+			"mode":         "reverse_tcp",
+			"address":      addr,
+			"enable":       true,
+			"timeout":      1000,
+			"scanInterval": "10s",
+			"identify": map[string]interface{}{
+				"mode": "source_ip",
+			},
+		}
+	}
+	cfg := config.DeviceConfig{
+		Connections: map[string]interface{}{"rev": connCfg()},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{
+				Name:         "m",
+				DevicePoints: []config.Point{writeOnlyTestPoint("p1", 1, "R")},
+			},
+			Devices: []config.Device{
+				{ID: "d1", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "127.0.0.1"}},
+				{ID: "d2", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "10.0.0.2"}},
+			},
+		}},
+	}
+	accept := func() error { return nil }
+	noop := func() {}
+	if err := p.UpdateConnections(cfg, []string{"rev"}, accept, noop); err != nil {
+		t.Fatalf("initial reverse setup: %v", err)
+	}
+	rc := p.connPool["rev"].(*reverseConnector)
+
+	// Connect real client for d1 (127.0.0.1) and attach a synthetic pipe session for d2.
+	clientD1, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial reverse listener for d1: %v", err)
+	}
+	defer clientD1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, ok := rc.getSession("d1"); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("d1 did not bind via source_ip")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	d2Client, d2Server := net.Pipe()
+	defer d2Client.Close()
+	defer d2Server.Close()
+	if !rc.registerSession("d2", &reverseSession{conn: d2Server, timeout: time.Second}) {
+		t.Fatal("failed to register synthetic d2 session")
+	}
+
+	// 1. Commit failure must leave listener, sessions, and point groups untouched.
+	failedCfg := cfg
+	failedCfg.DeviceModels = []config.DeviceModel{{
+		Model: config.Model{
+			Name:         "m",
+			DevicePoints: []config.Point{writeOnlyTestPoint("p1", 99, "R")},
+		},
+		Devices: cfg.DeviceModels[0].Devices,
+	}}
+	if err := p.UpdateConnections(failedCfg, []string{"rev"}, func() error { return errors.New("boom") }, noop); err == nil {
+		t.Fatal("expected commit failure")
+	}
+	if p.connPool["rev"] != rc || rc.closed.Load() || rc.devicePointGroups["d1"][0].Address != 1 {
+		t.Fatal("aborted in-place update mutated live reverseConnector")
+	}
+	if _, ok := rc.getSession("d1"); !ok {
+		t.Fatal("aborted in-place update dropped d1 session")
+	}
+
+	// 2. Remove d2, update model point address 1 -> 20, add d3:
+	// listener and d1 session stay alive; d2 session is closed.
+	cfg2 := config.DeviceConfig{
+		Connections: map[string]interface{}{"rev": connCfg()},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{
+				Name:         "m",
+				DevicePoints: []config.Point{writeOnlyTestPoint("p1", 20, "R")},
+			},
+			Devices: []config.Device{
+				{ID: "d1", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "127.0.0.1"}},
+				{ID: "d3", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "10.0.0.3"}},
+			},
+		}},
+	}
+	if err := p.UpdateConnections(cfg2, []string{"rev"}, accept, noop); err != nil {
+		t.Fatalf("in-place device/model swap: %v", err)
+	}
+	if p.connPool["rev"] != rc || rc.closed.Load() {
+		t.Fatal("in-place swap replaced or closed reverseConnector")
+	}
+	if _, ok := rc.getSession("d1"); !ok {
+		t.Fatal("retained device d1 lost its live session")
+	}
+	if _, ok := rc.getSession("d2"); ok {
+		t.Fatal("removed device d2 retained its session")
+	}
+	_ = d2Client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := d2Client.Read(make([]byte, 1)); err == nil {
+		t.Fatal("removed device d2 TCP connection was not closed")
+	}
+	if rc.devicePointGroups["d1"][0].Address != 20 || rc.devicePointGroups["d3"][0].Address != 20 {
+		t.Fatalf("updated point groups not applied: d1=%+v d3=%+v", rc.devicePointGroups["d1"], rc.devicePointGroups["d3"])
+	}
+
+	// 3. Changing d1's identifyValue retires d1's old session without restarting the listener.
+	cfg3 := config.DeviceConfig{
+		Connections: map[string]interface{}{"rev": connCfg()},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{
+				Name:         "m",
+				DevicePoints: []config.Point{writeOnlyTestPoint("p1", 20, "W")},
+			},
+			Devices: []config.Device{
+				{ID: "d1", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "10.0.0.9"}},
+			},
+		}},
+	}
+	if err := p.UpdateConnections(cfg3, []string{"rev"}, accept, noop); err != nil {
+		t.Fatalf("in-place identifyValue change: %v", err)
+	}
+	if p.connPool["rev"] != rc || rc.closed.Load() {
+		t.Fatal("identifyValue change restarted reverse listener")
+	}
+	if _, ok := rc.getSession("d1"); ok {
+		t.Fatal("d1 session was not retired when identifyValue changed")
+	}
+	if rc.collectTask != nil {
+		t.Fatal("write-only model transition did not disable collectTask")
+	}
+	_ = clientD1.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := clientD1.Read(make([]byte, 1)); err == nil {
+		t.Fatal("d1 TCP connection was not closed after identifyValue change")
+	}
+
+	// 4. Transition back from write-only (collectTask==nil) to readable restores collectTask in place.
+	cfg4 := config.DeviceConfig{
+		Connections: map[string]interface{}{"rev": connCfg()},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{
+				Name:         "m",
+				DevicePoints: []config.Point{writeOnlyTestPoint("p1", 25, "R")},
+			},
+			Devices: []config.Device{
+				{ID: "d1", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "127.0.0.1"}},
+			},
+		}},
+	}
+	if err := p.UpdateConnections(cfg4, []string{"rev"}, accept, noop); err != nil {
+		t.Fatalf("in-place write-only to readable transition: %v", err)
+	}
+	if p.connPool["rev"] != rc || rc.closed.Load() || rc.collectTask == nil {
+		t.Fatalf("write-only->readable transition failed: same=%v closed=%v task=%v", p.connPool["rev"] == rc, rc.closed.Load(), rc.collectTask != nil)
+	}
+}
+
+// Exercise the real cache swap, including the Shadow delete/add for a changed
+// model. The listener uses an ephemeral port and the session uses net.Pipe.
+func TestReverseInPlaceCommandAndState(t *testing.T) {
+	p := &Plugin{connPool: map[string]closeableConnector{}}
+	exporttest.Run(t, ProtocolName, p, func(_ *exporttest.Recorder) {
+		defer p.Destroy()
+		cache := driverbox.CoreCache()
+		for _, id := range []string{"A", "B"} {
+			dev, _ := cache.GetDevice(id)
+			dev.ConnectionKey = "rev"
+			if err := cache.AddOrUpdateDevice(dev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		updater := cache.(interface {
+			UpdateConnections(config.DeviceConfig, []string, func() error, func()) error
+		})
+		publish := func() {}
+		apply := func(address uint16, includeB bool, commitErr error) {
+			t.Helper()
+			conn := reverseConnMap("127.0.0.1:0")
+			conn["scanInterval"] = "1h"
+			conn["identify"] = map[string]string{"mode": identifyModeSourceIP}
+			devices := []config.Device{{ID: "A", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "127.0.0.1"}}}
+			if includeB {
+				devices = append(devices, config.Device{ID: "B", ConnectionKey: "rev", Properties: map[string]string{"unitID": "1", "identifyValue": "10.0.0.2"}})
+			}
+			cfg := config.DeviceConfig{
+				PluginName:  ProtocolName,
+				Connections: map[string]interface{}{"rev": conn},
+				DeviceModels: []config.DeviceModel{{
+					Model:   config.Model{Name: "batch", ModelID: "batch", DevicePoints: []config.Point{writeOnlyTestPoint("U", address, "RW")}},
+					Devices: devices,
+				}},
+			}
+			err := updater.UpdateConnections(cfg, []string{"rev"}, func() error { return commitErr }, publish)
+			if !errors.Is(err, commitErr) {
+				t.Fatalf("update: %v, want %v", err, commitErr)
+			}
+		}
+		apply(1, false, nil)
+		// Cold start loads cache-enriched devices before the first live update.
+		p.Initialize(liveCache.GetConfig(ProtocolName))
+		rc := p.connPool["rev"].(*reverseConnector)
+		firstScan := time.Now()
+		rc.activity.Lock()
+		group := rc.devicePointGroups["A"][0]
+		group.LatestTime, group.TimeOutCount = firstScan, 2
+		rc.activity.Unlock()
+		apply(1, true, nil)
+		after := rc.devicePointGroups["A"][0]
+		if p.connPool["rev"] != rc || after.LatestTime != firstScan || after.TimeOutCount != 2 {
+			t.Fatal("first reload adding B reset A's scan time or backoff")
+		}
+		server, client := net.Pipe()
+		if !rc.registerSession("A", &reverseSession{conn: server, timeout: time.Second}) {
+			t.Fatal("register A")
+		}
+		slave := &stringSlave{}
+		slave.set(1, []uint16{0})
+		done := make(chan struct{})
+		go func() { defer close(done); serveStringSlave(t, client, false, slave) }()
+		defer func() { _ = client.Close(); <-done }()
+		encode := func(mode plugin.EncodeMode) interface{} {
+			t.Helper()
+			cmd, err := rc.Encode("A", mode, plugin.PointData{PointName: "U", Value: 42})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return cmd
+		}
+		checkOnline := func(want bool) {
+			t.Helper()
+			if online, err := driverbox.Shadow().IsOnline("A"); err != nil || online != want {
+				t.Errorf("A online=%v err=%v, want %v", online, err, want)
+			}
+		}
+		oldRead, oldWrite := encode(plugin.ReadMode), encode(plugin.WriteMode)
+		if err := driverbox.Shadow().SetDevicePoint("A", "U", 12); err != nil {
+			t.Fatal(err)
+		}
+		// Host publish callbacks (e.g. northbound IEC104 online-point sync) read
+		// Shadow before UpdateConnections returns, so preserved online state
+		// must already be restored on the replacement Shadow during publish.
+		publishSawOnline := false
+		publish = func() {
+			if dev, ok := driverbox.Shadow().GetDevice("A"); ok && dev.Online && len(dev.Points) == 0 {
+				publishSawOnline = true
+			}
+		}
+		apply(20, false, nil)
+		publish = func() {}
+		if !publishSawOnline {
+			t.Fatal("replacement Shadow was not yet online during host publish")
+		}
+		checkOnline(true)
+		if dev, ok := driverbox.Shadow().GetDevice("A"); !ok || !dev.UpdatedAt.IsZero() || len(dev.Points) != 0 {
+			t.Error("new model inherited obsolete samples")
+		}
+		if p.connPool["rev"] != rc {
+			t.Fatal("unexpected connector replacement")
+		}
+		for _, cmd := range []interface{}{oldRead, oldWrite} {
+			if err := rc.Send(cmd); err == nil {
+				t.Error("stale command accepted")
+			}
+		}
+		if requests := slave.take(); len(requests) != 0 {
+			t.Errorf("stale I/O: %+v", requests)
+		}
+		fresh := encode(plugin.WriteMode)
+		apply(30, false, errors.New("commit failed"))
+		if err := rc.Send(fresh); err != nil {
+			t.Fatal(err)
+		}
+		if requests := slave.take(); len(requests) != 1 || requests[0].address != 20 {
+			t.Fatalf("write after rollback: %+v", requests)
+		}
+
+		latest := time.Now()
+		rc.activity.Lock()
+		g := rc.devicePointGroups["A"][0]
+		g.LatestTime, g.TimeOutCount = latest, 2
+		rc.activity.Unlock()
+		if err := driverbox.Shadow().MayBeOffline("A"); err != nil {
+			t.Fatal(err)
+		}
+		apply(20, true, nil)
+		if dev, ok := driverbox.Shadow().GetDevice("A"); !ok || !dev.Online || dev.DisconnectTimes != 1 {
+			t.Errorf("unchanged shadow was reset: %+v", dev)
+		}
+		// A newer health event on a preserved Shadow wins over the snapshot.
+		goOffline := func() {
+			if err := driverbox.Shadow().SetOffline("A"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		publish = goOffline
+		apply(20, false, nil)
+		publish = func() {}
+		checkOnline(false)
+		if after := rc.devicePointGroups["A"][0]; after.LatestTime != latest || after.TimeOutCount != 2 {
+			t.Error("A lost scan time or backoff after adding/removing B")
+		}
+		apply(30, false, nil)
+		checkOnline(false)
+		if after := rc.devicePointGroups["A"][0]; after.Address != 30 || !after.LatestTime.IsZero() || after.TimeOutCount != 0 {
+			t.Error("changed group inherited obsolete scan state")
+		}
+		// A real offline event on a replacement Shadow also wins.
+		if err := driverbox.Shadow().SetOnline("A"); err != nil {
+			t.Fatal(err)
+		}
+		publish = goOffline
+		apply(40, false, nil)
+		checkOnline(false)
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/orglibs/driver-box/v2/pkg/config"
 	"github.com/orglibs/driver-box/v2/pkg/convutil"
+	"github.com/orglibs/driver-box/v2/pkg/crontab"
 )
 
 var errConnectionUpdating = errors.New("modbus connection is being updated")
@@ -94,16 +96,31 @@ func (p *Plugin) UpdateConnections(cfg config.DeviceConfig, keys []string, commi
 // forward and reverse_tcp) while draining active I/O on old sessions. Callers
 // must invoke either commitAndSwap+activate or abort.
 func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (commitAndSwap func(), activate func(), abort func(), err error) {
+	type reverseInPlacePlan struct {
+		existing        *reverseConnector
+		staged          *reverseConnector
+		newCollectTask  *crontab.Future
+		hasReadGroups   bool
+		restoreSessions map[*reverseSession]func()
+	}
+
 	p.updateMu.Lock()
 	staged := map[string]liveConnector{}
 	stagedReverseAddrs := map[string]string{}
+	inPlace := map[string]*reverseInPlacePlan{}
 	var ready atomic.Bool
-	var old []liveConnector
+	var oldByKey map[string]liveConnector
 	var lockedOld []liveConnector
 	changingSet := false
 
 	cleanup := func() {
 		defer p.updateMu.Unlock()
+		p.pendingShadowRestore = nil
+		for _, plan := range inPlace {
+			if plan.newCollectTask != nil {
+				plan.newCollectTask.Disable()
+			}
+		}
 		for _, c := range lockedOld {
 			c.unlockActivity()
 		}
@@ -226,14 +243,47 @@ func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (com
 
 	// Block lookups only for changing routes. Never hold poolMu while waiting
 	// for I/O or invoking a callback: exports can synchronously call Connector.
-	old, err = p.beginUpdate(sortedKeys, seen, stagedReverseAddrs)
+	oldByKey, err = p.beginUpdate(sortedKeys, seen, stagedReverseAddrs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	changingSet = true
-	for _, c := range old {
-		c.lockActivity()
-		lockedOld = append(lockedOld, c)
+	for _, key := range sortedKeys {
+		if c, ok := oldByKey[key]; ok {
+			c.lockActivity()
+			lockedOld = append(lockedOld, c)
+		}
+	}
+	// When a reverse_tcp connection's transport/listener config is unchanged,
+	// swap its device metadata and point groups in place so the TCP listener
+	// and active client sessions stay connected without interruption.
+	for _, key := range sortedKeys {
+		oldRC, okOld := oldByKey[key].(*reverseConnector)
+		stagedRC, okStaged := staged[key].(*reverseConnector)
+		if !okOld || !okStaged || oldRC.closed.Load() || !reflect.DeepEqual(oldRC.config, stagedRC.config) {
+			continue
+		}
+		// Old scans are drained. Carry forward only scheduling state, keeping
+		// the freshly compiled points and the old configuration independent.
+		for id, groups := range stagedRC.devicePointGroups {
+			if oldDev, ok := oldRC.devicesMeta[id]; ok && reflect.DeepEqual(oldDev, stagedRC.devicesMeta[id]) {
+				preserveReverseSchedule(oldRC.devicePointGroups[id], groups)
+			}
+		}
+		hasReadGroups := stagedRC.hasReadGroups()
+		var newTask *crontab.Future
+		if hasReadGroups && oldRC.collectTask == nil {
+			newTask, err = oldRC.newCollectTask()
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		inPlace[key] = &reverseInPlacePlan{
+			existing:       oldRC,
+			staged:         stagedRC,
+			newCollectTask: newTask,
+			hasReadGroups:  hasReadGroups,
+		}
 	}
 
 	var done atomic.Bool
@@ -243,8 +293,22 @@ func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (com
 		}
 	}
 	commitAndSwap = func() {
-		for _, c := range old {
-			c.Close()
+		for _, key := range sortedKeys {
+			if plan, ok := inPlace[key]; ok {
+				plan.staged.Close()
+				plan.existing.liveReady = &ready
+				plan.restoreSessions = plan.existing.applyInPlace(
+					plan.staged.devicesMeta,
+					plan.staged.devicePointGroups,
+					plan.newCollectTask,
+					plan.hasReadGroups,
+				)
+				plan.newCollectTask = nil
+				continue
+			}
+			if c, ok := oldByKey[key]; ok {
+				c.Close()
+			}
 		}
 		for _, c := range lockedOld {
 			c.unlockActivity()
@@ -253,21 +317,41 @@ func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (com
 
 		p.poolMu.Lock()
 		for key := range seen {
+			if _, ok := inPlace[key]; ok {
+				continue
+			}
 			delete(p.connPool, key)
 		}
 		p.config = cfg
 		for k, c := range staged {
+			if _, ok := inPlace[k]; ok {
+				continue
+			}
 			p.connPool[k] = c
 		}
 		p.poolMu.Unlock()
+		if len(inPlace) > 0 {
+			p.pendingShadowRestore = func() {
+				for _, key := range sortedKeys {
+					if plan, ok := inPlace[key]; ok {
+						plan.existing.restoreActiveSessionsOnline(plan.restoreSessions)
+					}
+				}
+			}
+		}
 	}
 	activate = func() {
 		if done.CompareAndSwap(false, true) {
 			defer p.updateMu.Unlock()
+			p.pendingShadowRestore = nil
 			p.poolMu.Lock()
 			p.changing = nil
 			p.poolMu.Unlock()
 			for _, key := range sortedKeys {
+				if plan, ok := inPlace[key]; ok {
+					plan.existing.restoreActiveSessionsOnline(plan.restoreSessions)
+					continue
+				}
 				if c, ok := staged[key]; ok {
 					c.activateLive()
 				}
@@ -278,7 +362,17 @@ func (p *Plugin) PrepareConnections(cfg config.DeviceConfig, keys []string) (com
 	return commitAndSwap, activate, abort, nil
 }
 
-func (p *Plugin) beginUpdate(sortedKeys []string, keys map[string]bool, stagedReverseAddrs map[string]string) ([]liveConnector, error) {
+// RestoreLiveShadow restores preserved Shadow connection health right after the
+// core cache replaces Shadow entries and before the host's publish callback
+// reads Shadow online state (e.g. for northbound IEC104 online points).
+// Called on the update goroutine while updateMu is held.
+func (p *Plugin) RestoreLiveShadow() {
+	if p.pendingShadowRestore != nil {
+		p.pendingShadowRestore()
+	}
+}
+
+func (p *Plugin) beginUpdate(sortedKeys []string, keys map[string]bool, stagedReverseAddrs map[string]string) (map[string]liveConnector, error) {
 	p.poolMu.Lock()
 	defer p.poolMu.Unlock()
 	if p.connPool == nil {
@@ -300,16 +394,35 @@ func (p *Plugin) beginUpdate(sortedKeys []string, keys map[string]bool, stagedRe
 			}
 		}
 	}
-	old := make([]liveConnector, 0, len(sortedKeys))
+	old := make(map[string]liveConnector, len(sortedKeys))
 	for _, key := range sortedKeys {
 		if existing, ok := p.connPool[key]; ok {
 			c, ok := existing.(liveConnector)
 			if !ok {
 				return nil, errors.New("connection is not reloadable")
 			}
-			old = append(old, c)
+			old[key] = c
 		}
 	}
 	p.changing = keys
 	return old, nil
+}
+
+// A changed read plan must be sampled immediately, even if the old registers
+// were in backoff. Compare all groups before copying any scheduling state.
+func preserveReverseSchedule(old, next []*pointGroup) {
+	if len(old) != len(next) {
+		return
+	}
+	for i, a := range old {
+		b := next[i]
+		if a.UnitID != b.UnitID || a.RegisterType != b.RegisterType || a.Address != b.Address ||
+			a.Quantity != b.Quantity || a.Duration != b.Duration || !reflect.DeepEqual(a.Points, b.Points) {
+			return
+		}
+	}
+	for i, a := range old {
+		next[i].LatestTime = a.LatestTime
+		next[i].TimeOutCount = a.TimeOutCount
+	}
 }

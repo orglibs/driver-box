@@ -235,6 +235,10 @@ type reverseConnector struct {
 	devicePointGroups map[string][]*pointGroup
 	// devicesMeta 维护连接下的所有物模型设备元信息
 	devicesMeta map[string]config.Device
+	// metaVersion 在设备增删或 identifyValue 变更时递增，避免旧握手写入过期绑定
+	metaVersion uint64
+	// Guarded by activity. Point-only edits also invalidate encoded commands.
+	configVersion uint64
 
 	collectTask *crontab.Future
 
@@ -666,6 +670,7 @@ func (rc *reverseConnector) handleIncomingConn(conn net.Conn) {
 	}
 
 	// 探测与匹配设备 ID
+	identVersion := rc.currentMetaVersion()
 	deviceId, err := rc.identifyDevice(session)
 	if err != nil {
 		modbusLog().Warn("modbus reverse identify client failed, disconnecting",
@@ -683,7 +688,7 @@ func (rc *reverseConnector) handleIncomingConn(conn net.Conn) {
 	session.timeout = time.Duration(rc.config.Timeout) * time.Millisecond
 
 	// 注册会话并踢除旧连接
-	if !rc.registerSession(deviceId, session) {
+	if !rc.registerIdentifiedSession(deviceId, session, identVersion) {
 		_ = session.Close()
 		return
 	}
@@ -821,11 +826,36 @@ func resolveUniqueDevice(matches []string, description string) (string, error) {
 	}
 }
 
+func (rc *reverseConnector) currentMetaVersion() uint64 {
+	rc.mutex.RLock()
+	v := rc.metaVersion
+	rc.mutex.RUnlock()
+	return v
+}
+
+func (rc *reverseConnector) registerIdentifiedSession(deviceId string, session *reverseSession, expectedVersion uint64) bool {
+	return rc.registerSessionInternal(deviceId, session, true, expectedVersion)
+}
+
 func (rc *reverseConnector) registerSession(deviceId string, session *reverseSession) bool {
+	return rc.registerSessionInternal(deviceId, session, false, 0)
+}
+
+func (rc *reverseConnector) registerSessionInternal(deviceId string, session *reverseSession, requireConfigured bool, expectedVersion uint64) bool {
 	rc.mutex.Lock()
 	if rc.closed.Load() {
 		rc.mutex.Unlock()
 		return false
+	}
+	if requireConfigured {
+		if rc.metaVersion != expectedVersion {
+			rc.mutex.Unlock()
+			return false
+		}
+		if _, exists := rc.devicesMeta[deviceId]; !exists {
+			rc.mutex.Unlock()
+			return false
+		}
 	}
 
 	// 踢除旧连接（如果桩掉线重连）
@@ -913,6 +943,8 @@ func (rc *reverseConnector) addDeviceChecked(model config.DeviceModel, dev confi
 	rc.mutex.Lock()
 	defer rc.mutex.Unlock()
 
+	// Match the metadata populated by the cache on cold start.
+	dev.PluginName, dev.ModelName = ProtocolName, model.Name
 	rc.devicesMeta[dev.ID] = dev
 
 	groupIndex := 0
@@ -1026,16 +1058,124 @@ func isReverseConnectionClosed(err error) bool {
 		strings.Contains(message, "forcibly closed")
 }
 
-func (rc *reverseConnector) initCollectTask() (*crontab.Future, error) {
+func (rc *reverseConnector) hasReadGroups() bool {
 	rc.mutex.RLock()
-	readGroups := 0
+	defer rc.mutex.RUnlock()
 	for _, groups := range rc.devicePointGroups {
-		readGroups += len(groups)
+		if len(groups) > 0 {
+			return true
+		}
 	}
-	rc.mutex.RUnlock()
-	if readGroups == 0 {
+	return false
+}
+
+// applyInPlace swaps device metadata and point groups on a live reverseConnector
+// while keeping the TCP listener and still-valid client sessions open.
+// Caller must hold rc.activity.Lock().
+func (rc *reverseConnector) applyInPlace(
+	newMeta map[string]config.Device,
+	newGroups map[string][]*pointGroup,
+	newCollectTask *crontab.Future,
+	newHasReadGroups bool,
+) map[*reverseSession]func() {
+	rc.configVersion++
+	rc.mutex.Lock()
+	restore := make(map[*reverseSession]func(), len(rc.deviceSessions))
+	s := shadow.Shadow()
+	oldMeta := rc.devicesMeta
+	var retiredSessions []*reverseSession
+	var retiredIDs []string
+
+	singleDevice := rc.config != nil && rc.config.Identify != nil && rc.config.Identify.Mode == identifyModeSingleDevice
+	for deviceID, session := range rc.deviceSessions {
+		nextDev, kept := newMeta[deviceID]
+		retire := !kept
+		if kept && !singleDevice {
+			oldDev := oldMeta[deviceID]
+			if oldDev.Properties["identifyValue"] != nextDev.Properties["identifyValue"] {
+				retire = true
+			}
+		}
+		if retire {
+			delete(rc.deviceSessions, deviceID)
+			delete(rc.connDevices, session.conn)
+			retiredSessions = append(retiredSessions, session)
+			retiredIDs = append(retiredIDs, deviceID)
+			continue
+		}
+		restore[session] = s.PreserveConnection(deviceID)
+	}
+	bindingChanged := len(oldMeta) != len(newMeta)
+	for deviceID, oldDev := range oldMeta {
+		nextDev, kept := newMeta[deviceID]
+		if !kept {
+			bindingChanged = true
+			rc.latestIoTimes.Delete(deviceID)
+			rc.intervalLocks.Delete(deviceID)
+			rc.writeStates.Delete(deviceID)
+			delete(rc.lateLogs, deviceID)
+			continue
+		}
+		if !singleDevice && oldDev.Properties["identifyValue"] != nextDev.Properties["identifyValue"] {
+			bindingChanged = true
+		}
+	}
+	if bindingChanged {
+		rc.metaVersion++
+	}
+
+	rc.devicesMeta = newMeta
+	rc.devicePointGroups = newGroups
+
+	var oldCollectTask *crontab.Future
+	if !newHasReadGroups && rc.collectTask != nil {
+		oldCollectTask = rc.collectTask
+		rc.collectTask = nil
+	} else if newHasReadGroups && rc.collectTask == nil && newCollectTask != nil {
+		rc.collectTask = newCollectTask
+	}
+	rc.mutex.Unlock()
+
+	if oldCollectTask != nil {
+		oldCollectTask.Disable()
+	}
+	for i, session := range retiredSessions {
+		_ = session.Close()
+		_ = s.SetOffline(retiredIDs[i])
+	}
+	return restore
+}
+
+// A cache rebuild can replace a device's Shadow. Leave preserved Shadows alone
+// and allow a genuine reconnect during publication to supersede an offline session.
+func (rc *reverseConnector) restoreActiveSessionsOnline(restore map[*reverseSession]func()) {
+	rc.mutex.RLock()
+	defer rc.mutex.RUnlock()
+	s := shadow.Shadow()
+	for id, session := range rc.deviceSessions {
+		if session.closed.Load() {
+			continue
+		}
+		if retained, ok := restore[session]; ok {
+			retained()
+		} else if online, err := s.IsOnline(id); err == nil && !online {
+			// A new binding may have arrived before the cache added its Shadow.
+			_ = s.SetOnlineForNewConnection(id)
+			if restore != nil {
+				restore[session] = func() {}
+			}
+		}
+	}
+}
+
+func (rc *reverseConnector) initCollectTask() (*crontab.Future, error) {
+	if !rc.hasReadGroups() {
 		return nil, nil
 	}
+	return rc.newCollectTask()
+}
+
+func (rc *reverseConnector) newCollectTask() (*crontab.Future, error) {
 	scanInterval, err := crontab.ParseDurationOrDefault(rc.config.ScanInterval, time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("invalid scanInterval: %w", err)
@@ -1303,6 +1443,9 @@ func (rc *reverseConnector) Send(data interface{}) error {
 	if !ok {
 		return errors.New("invalid command payload")
 	}
+	if cmd.reverseVersion != rc.configVersion {
+		return errors.New("modbus reverse configuration changed after encoding")
+	}
 
 	switch cmd.Mode {
 	case plugin.ReadMode:
@@ -1409,8 +1552,9 @@ func (rc *reverseConnector) Encode(deviceId string, mode plugin.EncodeMode, valu
 			writeValues = append(writeValues, &wv)
 		}
 		return command{
-			Mode:  plugin.WriteMode,
-			Value: mergeReverseWriteValues(writeValues, rc.config.BatchWriteLen),
+			reverseVersion: rc.configVersion,
+			Mode:           plugin.WriteMode,
+			Value:          mergeReverseWriteValues(writeValues, rc.config.BatchWriteLen),
 		}, nil
 	}
 	return nil, fmt.Errorf("unsupported reverse connector encode mode: %s", mode)
@@ -1448,7 +1592,7 @@ func (rc *reverseConnector) encodeRead(deviceID string, values []plugin.PointDat
 			return nil, fmt.Errorf("point [%s] is not readable for device [%s]", value.PointName, deviceID)
 		}
 	}
-	return command{Mode: plugin.ReadMode, Value: request}, nil
+	return command{reverseVersion: rc.configVersion, Mode: plugin.ReadMode, Value: request}, nil
 }
 
 func mergeReverseWriteValues(values []*writeValue, batchWriteLen uint16) []*writeValue {
