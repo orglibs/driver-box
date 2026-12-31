@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/julienschmidt/httprouter"
@@ -25,7 +26,7 @@ var srv *http.Server
 type Export struct {
 	discoverMu   sync.Mutex
 	discoverConn net.PacketConn
-	ready        bool
+	ready        atomic.Bool
 	httpListen   string
 }
 
@@ -55,7 +56,7 @@ func (export *Export) Init() error {
 		export.httpListen = "8081"
 	}
 
-	export.ready = true
+	export.ready.Store(true)
 	export.registerApi()
 	// Publish the listener before Init returns so failure cleanup cannot race
 	// with a discovery goroutine that has not bound its socket yet.
@@ -64,7 +65,7 @@ func (export *Export) Init() error {
 }
 
 func (export *Export) Destroy() error {
-	export.ready = false
+	export.ready.Store(false)
 	export.stopDiscover()
 	if srv != nil {
 		_ = srv.Shutdown(context.Background())
@@ -92,5 +93,5 @@ func (export *Export) OnEvent(eventCode event.EventCode, key string, eventValue 
 }
 
 func (export *Export) IsReady() bool {
-	return export.ready
+	return export.ready.Load()
 }

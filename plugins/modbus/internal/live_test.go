@@ -2,6 +2,7 @@ package internal
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -329,4 +330,307 @@ func TestLiveVirtualDestroyFromExport(t *testing.T) {
 			t.Fatal("destroy blocked on its own export")
 		}
 	})
+}
+
+func reserveReverseTestAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve tcp addr: %v", err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+func reverseConnMap(addr string) map[string]interface{} {
+	return map[string]interface{}{
+		"enable":       true,
+		"address":      addr,
+		"mode":         "reverse_tcp",
+		"scanInterval": "50ms",
+		"identify": map[string]interface{}{
+			"mode": identifyModeSingleDevice,
+		},
+	}
+}
+
+func TestReverseUpdateConnectionsLiveReloadAndIsolation(t *testing.T) {
+	addrA := reserveReverseTestAddr(t)
+	addrB := reserveReverseTestAddr(t)
+
+	p := &Plugin{connPool: map[string]closeableConnector{}}
+	defer p.Destroy()
+
+	cfg := config.DeviceConfig{
+		Connections: map[string]interface{}{
+			"revA": reverseConnMap(addrA),
+			"revB": reverseConnMap(addrB),
+		},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{
+				Name: "revModel",
+				DevicePoints: []config.Point{
+					writeOnlyTestPoint("p1", 0, "R"),
+				},
+			},
+			Devices: []config.Device{
+				{ID: "devA", ConnectionKey: "revA", Properties: map[string]string{"unitID": "1"}},
+				{ID: "devB", ConnectionKey: "revB", Properties: map[string]string{"unitID": "1"}},
+			},
+		}},
+	}
+	accept := func() error { return nil }
+	noop := func() {}
+
+	if err := p.UpdateConnections(cfg, []string{"revA", "revB"}, accept, noop); err != nil {
+		t.Fatalf("initial reverse UpdateConnections: %v", err)
+	}
+	oldA := p.connPool["revA"].(*reverseConnector)
+	oldB := p.connPool["revB"].(*reverseConnector)
+
+	// Connect real TCP clients to both reverse listeners.
+	clientA, err := net.DialTimeout("tcp", addrA, time.Second)
+	if err != nil {
+		t.Fatalf("dial revA: %v", err)
+	}
+	defer clientA.Close()
+	clientB, err := net.DialTimeout("tcp", addrB, time.Second)
+	if err != nil {
+		t.Fatalf("dial revB: %v", err)
+	}
+	defer clientB.Close()
+
+	// Reject listen address conflict with an unchanged reverse connection before commit.
+	conflictCfg := config.DeviceConfig{
+		Connections: map[string]interface{}{
+			"revA": reverseConnMap(addrA),
+			"revB": reverseConnMap(addrB),
+			"revC": reverseConnMap(addrB),
+		},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{
+				Name:         "revModel",
+				DevicePoints: cfg.DeviceModels[0].DevicePoints,
+			},
+			Devices: append(append([]config.Device(nil), cfg.DeviceModels[0].Devices...),
+				config.Device{ID: "devC", ConnectionKey: "revC", Properties: map[string]string{"unitID": "1"}}),
+		}},
+	}
+	committed := false
+	if err := p.UpdateConnections(conflictCfg, []string{"revC"}, func() error { committed = true; return nil }, noop); err == nil || committed {
+		t.Fatalf("expected conflict error without commit, err=%v committed=%v", err, committed)
+	}
+	if p.connPool["revA"] != oldA || p.connPool["revB"] != oldB || oldA.closed.Load() || oldB.closed.Load() {
+		t.Fatal("failed conflict update disturbed existing reverse connectors")
+	}
+
+	// Reload revA on the SAME port with an updated point address; revB must remain untouched.
+	cfg.DeviceModels[0].DevicePoints = []config.Point{writeOnlyTestPoint("p1", 10, "R")}
+	if err := p.UpdateConnections(cfg, []string{"revA"}, accept, noop); err != nil {
+		t.Fatalf("same-port revA reload: %v", err)
+	}
+	newA := p.connPool["revA"].(*reverseConnector)
+	if !oldA.closed.Load() || newA == oldA || p.connPool["revB"] != oldB || oldB.closed.Load() {
+		t.Fatal("same-port reverse reload did not isolate revA from revB")
+	}
+	// Old clientA connection should be closed by oldA.Close().
+	_ = clientA.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := clientA.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected old revA client connection to be closed")
+	}
+	// New revA listener should accept connections on the exact same port.
+	clientA2, err := net.DialTimeout("tcp", addrA, time.Second)
+	if err != nil {
+		t.Fatalf("dial reloaded revA on same port: %v", err)
+	}
+	_ = clientA2.Close()
+
+	// Swap listen addresses between revA and revB in a single batch update.
+	cfg.Connections["revA"] = reverseConnMap(addrB)
+	cfg.Connections["revB"] = reverseConnMap(addrA)
+	if err := p.UpdateConnections(cfg, []string{"revA", "revB"}, accept, noop); err != nil {
+		t.Fatalf("reverse port swap: %v", err)
+	}
+	if !newA.closed.Load() || !oldB.closed.Load() {
+		t.Fatal("port swap did not close previous listeners")
+	}
+	for _, addr := range []string{addrA, addrB} {
+		c, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatalf("dial swapped listener %s: %v", addr, err)
+		}
+		_ = c.Close()
+	}
+
+	// Removing revA must close its listener and release the port.
+	delete(cfg.Connections, "revA")
+	cfg.DeviceModels[0].Devices = []config.Device{
+		{ID: "devB", ConnectionKey: "revB", Properties: map[string]string{"unitID": "1"}},
+	}
+	if err := p.UpdateConnections(cfg, []string{"revA"}, accept, noop); err != nil {
+		t.Fatalf("remove revA: %v", err)
+	}
+	if p.connPool["revA"] != nil {
+		t.Fatal("revA remained in connPool after removal")
+	}
+	checkFree, err := net.Listen("tcp", addrB)
+	if err != nil {
+		t.Fatalf("removed revA did not release port %s: %v", addrB, err)
+	}
+	_ = checkFree.Close()
+}
+
+func TestReverseLiveUpdateDrainsActivity(t *testing.T) {
+	// Verify activity drain before commit on reverseConnector.
+	rcConf := &ConnectionConfig{}
+	rcConf.ConnectionKey = "rev1"
+	rc := &reverseConnector{
+		config: rcConf,
+		stopCh: make(chan struct{}),
+	}
+	rc.activity.RLock()
+	p := &Plugin{connPool: map[string]closeableConnector{"rev1": rc}}
+	defer p.Destroy()
+
+	committed := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- p.UpdateConnections(config.DeviceConfig{}, []string{"rev1"}, func() error {
+			close(committed)
+			return nil
+		}, func() {})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for rc.activity.TryRLock() {
+		rc.activity.RUnlock()
+		if time.Now().After(deadline) {
+			t.Fatal("reverse update did not begin draining activity")
+		}
+		runtime.Gosched()
+	}
+	if err := rc.Send(command{}); !errors.Is(err, errConnectionUpdating) {
+		t.Fatalf("Send during drain = %v, want errConnectionUpdating", err)
+	}
+	select {
+	case <-committed:
+		t.Fatal("committed before reverse activity drained")
+	default:
+	}
+	rc.activity.RUnlock()
+	if err := <-done; err != nil {
+		t.Fatalf("reverse drain update failed: %v", err)
+	}
+	if !rc.closed.Load() {
+		t.Fatal("old reverseConnector was not closed")
+	}
+}
+
+func TestReverseBusyPortRecovery(t *testing.T) {
+	for _, mode := range []string{"startup", "reload"} {
+		t.Run(mode, func(t *testing.T) {
+			p := &Plugin{connPool: map[string]closeableConnector{}}
+			defer p.Destroy()
+			blocker, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("bind blocker: %v", err)
+			}
+			busyAddr := blocker.Addr().String()
+			cfg := config.DeviceConfig{
+				Connections: map[string]interface{}{"revBusy": reverseConnMap(busyAddr)},
+				DeviceModels: []config.DeviceModel{{
+					Model: config.Model{
+						Name:         "m",
+						DevicePoints: []config.Point{writeOnlyTestPoint("p1", 0, "R")},
+					},
+					Devices: []config.Device{{ID: "d1", ConnectionKey: "revBusy", Properties: map[string]string{"unitID": "1"}}},
+				}},
+			}
+			if mode == "startup" {
+				p.Initialize(cfg)
+			} else if err := p.UpdateConnections(cfg, []string{"revBusy"}, func() error { return nil }, func() {}); err != nil {
+				_ = blocker.Close()
+				t.Fatalf("UpdateConnections on busy port: %v", err)
+			}
+			_ = blocker.Close()
+
+			staged, ok := p.connPool["revBusy"].(*reverseConnector)
+			if !ok {
+				t.Fatal("temporarily busy listener was discarded")
+			}
+			retryDeadline := time.Now().Add(2 * time.Second)
+			for staged.listenAddr() == nil {
+				if time.Now().After(retryDeadline) {
+					t.Fatal("reverse listener did not recover after port was freed")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			conn, err := net.DialTimeout("tcp", busyAddr, time.Second)
+			if err != nil {
+				t.Fatalf("dial recovered reverse listener: %v", err)
+			}
+			_ = conn.Close()
+		})
+	}
+}
+
+func TestReverseAddressValidationAndConflictNormalization(t *testing.T) {
+	p := &Plugin{connPool: map[string]closeableConnector{}}
+	defer p.Destroy()
+
+	// Invalid hosts must be rejected before commit.
+	for _, badAddr := range []string{"999.999.999.999:5020", "bad host:5020"} {
+		cfg := config.DeviceConfig{
+			Connections: map[string]interface{}{"revBad": reverseConnMap(badAddr)},
+			DeviceModels: []config.DeviceModel{{
+				Model: config.Model{
+					Name:         "m",
+					DevicePoints: []config.Point{writeOnlyTestPoint("p1", 0, "R")},
+				},
+				Devices: []config.Device{{ID: "d1", ConnectionKey: "revBad", Properties: map[string]string{"unitID": "1"}}},
+			}},
+		}
+		committed := false
+		if err := p.UpdateConnections(cfg, []string{"revBad"}, func() error { committed = true; return nil }, func() {}); err == nil || committed {
+			t.Fatalf("expected invalid host %q rejected before commit, err=%v committed=%v", badAddr, err, committed)
+		}
+	}
+
+	// Normalized port and IP conflicts.
+	for _, pair := range [][2]string{
+		{"0.0.0.0:0502", "0.0.0.0:502"},
+		{":5020", "127.0.0.1:5020"},
+		{"127.0.0.1:5020", "[::ffff:127.0.0.1]:5020"},
+	} {
+		if !reverseListenConflict(pair[0], pair[1]) {
+			t.Fatalf("expected conflict between %q and %q", pair[0], pair[1])
+		}
+	}
+
+	// Whitespace-padded listen address must be trimmed and bind cleanly.
+	addr := reserveReverseTestAddr(t)
+	paddedAddr := " " + addr + " "
+	cfg := config.DeviceConfig{
+		Connections: map[string]interface{}{"revTrim": reverseConnMap(paddedAddr)},
+		DeviceModels: []config.DeviceModel{{
+			Model: config.Model{
+				Name:         "m",
+				DevicePoints: []config.Point{writeOnlyTestPoint("p1", 0, "R")},
+			},
+			Devices: []config.Device{{ID: "d1", ConnectionKey: "revTrim", Properties: map[string]string{"unitID": "1"}}},
+		}},
+	}
+	if err := p.UpdateConnections(cfg, []string{"revTrim"}, func() error { return nil }, func() {}); err != nil {
+		t.Fatalf("UpdateConnections with padded address: %v", err)
+	}
+	rc := p.connPool["revTrim"].(*reverseConnector)
+	if rc.config.Address != addr {
+		t.Fatalf("expected trimmed address %q, got %q", addr, rc.config.Address)
+	}
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial trimmed reverse listener: %v", err)
+	}
+	_ = conn.Close()
 }

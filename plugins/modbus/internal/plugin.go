@@ -106,7 +106,8 @@ func (p *Plugin) initNetworks(config config.DeviceConfig) {
 		}
 
 		if connectionConfig.Mode == "reverse_tcp" {
-			rc, err := newReverseConnector(p, connectionConfig)
+			// 与热更新共用 Start 的监听和退避重试，端口暂被占用时保留连接。
+			rc, err := newStagedReverseConnector(p, connectionConfig)
 			if err != nil {
 				driverbox.Log().Error("init reverse connector error", zap.String("connectionKey", key), zap.Error(err))
 				continue

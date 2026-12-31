@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -209,14 +210,18 @@ type reverseWriteState struct {
 }
 
 type reverseConnector struct {
-	config    *ConnectionConfig
-	plugin    *Plugin
-	listener  net.Listener
-	tlsConfig *tls.Config
-	closed    atomic.Bool
-	mutex     sync.RWMutex
-	startOnce sync.Once
-	closeOnce sync.Once
+	activity   sync.RWMutex
+	liveReady  *atomic.Bool
+	config     *ConnectionConfig
+	plugin     *Plugin
+	listener   net.Listener
+	tlsConfig  *tls.Config
+	closed     atomic.Bool
+	stopCh     chan struct{}
+	acceptDone chan struct{}
+	mutex      sync.RWMutex
+	startOnce  sync.Once
+	closeOnce  sync.Once
 
 	// deviceSessions 活跃会话映射：deviceId -> *reverseSession
 	deviceSessions map[string]*reverseSession
@@ -239,15 +244,51 @@ type reverseConnector struct {
 }
 
 func newReverseConnector(p *Plugin, cf *ConnectionConfig) (*reverseConnector, error) {
+	return newReverseConnectorWithListen(p, cf, true)
+}
+
+func newStagedReverseConnector(p *Plugin, cf *ConnectionConfig) (*reverseConnector, error) {
+	return newReverseConnectorWithListen(p, cf, false)
+}
+
+func parseReverseListenAddr(address string) (*net.TCPAddr, error) {
+	trimmed := strings.TrimSpace(address)
+	_, portText, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid modbus reverse listen address %q: %w", address, err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid modbus reverse listen port in %q", address)
+	}
+	resolved, err := net.ResolveTCPAddr("tcp", trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid modbus reverse listen address %q: %w", address, err)
+	}
+	return resolved, nil
+}
+
+func validateReverseAddress(address string) error {
+	_, err := parseReverseListenAddr(address)
+	return err
+}
+
+func newReverseConnectorWithListen(p *Plugin, cf *ConnectionConfig, listenNow bool) (*reverseConnector, error) {
 	if cf == nil {
 		return nil, errors.New("modbus reverse connection config is required")
 	}
+	cf.Address = strings.TrimSpace(cf.Address)
 	if err := normalizeIdentifyConfig(cf.Identify); err != nil {
 		return nil, err
 	}
 	tlsConfig, err := reverseTLSConfig(cf)
 	if err != nil {
 		return nil, err
+	}
+	if !listenNow {
+		if err := validateReverseAddress(cf.Address); err != nil {
+			return nil, err
+		}
 	}
 	if cf.MinInterval == 0 {
 		cf.MinInterval = 100
@@ -262,9 +303,12 @@ func newReverseConnector(p *Plugin, cf *ConnectionConfig) (*reverseConnector, er
 		cf.BatchReadLen = 32
 	}
 
-	listener, err := net.Listen("tcp", cf.Address)
-	if err != nil {
-		return nil, fmt.Errorf("modbus reverse listener error on %s: %w", cf.Address, err)
+	var listener net.Listener
+	if listenNow {
+		listener, err = net.Listen("tcp", cf.Address)
+		if err != nil {
+			return nil, fmt.Errorf("modbus reverse listener error on %s: %w", cf.Address, err)
+		}
 	}
 
 	rc := &reverseConnector{
@@ -272,6 +316,7 @@ func newReverseConnector(p *Plugin, cf *ConnectionConfig) (*reverseConnector, er
 		plugin:            p,
 		listener:          listener,
 		tlsConfig:         tlsConfig,
+		stopCh:            make(chan struct{}),
 		deviceSessions:    make(map[string]*reverseSession),
 		pendingConns:      make(map[net.Conn]struct{}),
 		connDevices:       make(map[net.Conn]string),
@@ -404,10 +449,57 @@ func ipRangesOverlap(a, b *net.IPNet) bool {
 
 func (rc *reverseConnector) Start() {
 	rc.startOnce.Do(func() {
-		if !rc.closed.Load() {
-			go rc.acceptLoop()
+		rc.mutex.Lock()
+		if rc.closed.Load() {
+			rc.mutex.Unlock()
+			return
 		}
+		if rc.listener == nil && rc.config != nil && rc.config.Address != "" {
+			if l, err := net.Listen("tcp", rc.config.Address); err == nil {
+				rc.listener = l
+			} else {
+				modbusLog().Error("modbus reverse listener bind failed; will retry",
+					zap.String("connectionKey", rc.config.ConnectionKey),
+					zap.String("address", rc.config.Address),
+					zap.Error(err))
+			}
+		}
+		done := make(chan struct{})
+		rc.acceptDone = done
+		rc.mutex.Unlock()
+		go func() {
+			defer close(done)
+			rc.acceptLoop()
+		}()
 	})
+}
+
+func (rc *reverseConnector) listenAddr() net.Addr {
+	rc.mutex.RLock()
+	l := rc.listener
+	rc.mutex.RUnlock()
+	if l == nil {
+		return nil
+	}
+	return l.Addr()
+}
+
+func (rc *reverseConnector) sleepOrStop(d time.Duration) bool {
+	if rc.closed.Load() {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if rc.stopCh != nil {
+		select {
+		case <-rc.stopCh:
+			return false
+		case <-timer.C:
+			return !rc.closed.Load()
+		}
+	}
+	<-timer.C
+	return !rc.closed.Load()
 }
 
 func modbusLog() *zap.Logger {
@@ -419,11 +511,71 @@ func modbusLog() *zap.Logger {
 }
 
 func (rc *reverseConnector) acceptLoop() {
-	modbusLog().Info("modbus reverse server started listening", zap.String("address", rc.config.Address))
+	rc.mutex.RLock()
+	l := rc.listener
+	rc.mutex.RUnlock()
+	if l != nil {
+		modbusLog().Info("modbus reverse server started listening", zap.String("address", rc.config.Address))
+	}
+
 	var tempDelay time.Duration
 	var acceptFail *collectFailure
+	var bindDelay time.Duration
+	var bindFail *collectFailure
 	for {
-		conn, err := rc.listener.Accept()
+		if l == nil {
+			if bindDelay == 0 {
+				bindDelay = 50 * time.Millisecond
+			} else {
+				bindDelay *= 2
+				if bindDelay > 5*time.Second {
+					bindDelay = 5 * time.Second
+				}
+			}
+			if !rc.sleepOrStop(bindDelay) {
+				return
+			}
+			bound, err := net.Listen("tcp", rc.config.Address)
+			if err != nil {
+				now := time.Now()
+				if bindFail == nil {
+					bindFail = &collectFailure{since: now}
+				}
+				if bindFail.record(err, now) {
+					fields := []zap.Field{
+						zap.String("connectionKey", rc.config.ConnectionKey),
+						zap.String("address", rc.config.Address),
+						zap.Error(err),
+						zap.Duration("retryDelay", bindDelay),
+					}
+					if bindFail.total > 1 {
+						fields = append(fields,
+							zap.Uint64("totalFailures", bindFail.total),
+							zap.Uint64("newFailures", bindFail.pending),
+							zap.Duration("failureDuration", now.Sub(bindFail.since)),
+						)
+					}
+					modbusLog().Warn("modbus reverse listener retry failed", fields...)
+					bindFail.lastLog = now
+					bindFail.pending = 0
+				}
+				continue
+			}
+			rc.mutex.Lock()
+			if rc.closed.Load() {
+				rc.mutex.Unlock()
+				_ = bound.Close()
+				return
+			}
+			rc.listener = bound
+			rc.mutex.Unlock()
+			l = bound
+			bindDelay = 0
+			bindFail = nil
+			modbusLog().Info("modbus reverse server started listening", zap.String("address", rc.config.Address))
+		}
+
+		conn, err := l.Accept()
 		if err != nil {
 			if rc.closed.Load() {
 				return
@@ -453,8 +605,7 @@ func (rc *reverseConnector) acceptLoop() {
 				acceptFail.lastLog = now
 				acceptFail.pending = 0
 			}
-			time.Sleep(tempDelay)
-			if rc.closed.Load() {
+			if !rc.sleepOrStop(tempDelay) {
 				return
 			}
 			continue
@@ -751,6 +902,14 @@ func (rc *reverseConnector) getSession(deviceId string) (*reverseSession, bool) 
 }
 
 func (rc *reverseConnector) addDevice(model config.DeviceModel, dev config.Device) {
+	_ = rc.addDeviceChecked(model, dev, false)
+}
+
+func (rc *reverseConnector) addDeviceStrict(model config.DeviceModel, dev config.Device) error {
+	return rc.addDeviceChecked(model, dev, true)
+}
+
+func (rc *reverseConnector) addDeviceChecked(model config.DeviceModel, dev config.Device, strict bool) error {
 	rc.mutex.Lock()
 	defer rc.mutex.Unlock()
 
@@ -766,7 +925,10 @@ func (rc *reverseConnector) addDevice(model config.DeviceModel, dev config.Devic
 		if err != nil {
 			modbusLog().Error("invalid Modbus write-only read barrier", zap.String("connectionKey", rc.config.ConnectionKey), zap.String("deviceId", dev.ID), zap.Error(err))
 			delete(rc.devicePointGroups, dev.ID)
-			return
+			if strict {
+				return err
+			}
+			return nil
 		}
 	}
 
@@ -777,8 +939,11 @@ func (rc *reverseConnector) addDevice(model config.DeviceModel, dev config.Devic
 
 	points, selectionErr := model.PointsFor(dev)
 	if selectionErr != nil {
-		driverbox.Log().Error("invalid device point selection", zap.Error(selectionErr))
-		return
+		modbusLog().Error("invalid device point selection", zap.Error(selectionErr))
+		if strict {
+			return selectionErr
+		}
+		return nil
 	}
 	for _, point := range points {
 		if point.ReadWrite() != config.ReadWrite_R && point.ReadWrite() != config.ReadWrite_RW {
@@ -787,6 +952,9 @@ func (rc *reverseConnector) addDevice(model config.DeviceModel, dev config.Devic
 		ext, err := convToPointExtend(point)
 		if err != nil {
 			modbusLog().Error("error modbus reverse point config", zap.String("deviceId", dev.ID), zap.Any("point", point), zap.Error(err))
+			if strict {
+				return err
+			}
 			continue
 		}
 		if blocked := overlappingWriteOnlyPoint(uint32(ext.Address), uint32(ext.Address)+uint32(ext.Quantity), ext.RegisterType, barriers); blocked != nil {
@@ -827,6 +995,7 @@ func (rc *reverseConnector) addDevice(model config.DeviceModel, dev config.Devic
 		}
 	}
 	rc.devicePointGroups[dev.ID] = groups
+	return nil
 }
 
 func (rc *reverseConnector) writeState(deviceID string) *reverseWriteState {
@@ -873,7 +1042,9 @@ func (rc *reverseConnector) initCollectTask() (*crontab.Future, error) {
 	}
 
 	return driverbox.AddFunc(scanInterval.String(), func() {
-		if rc.closed.Load() {
+		rc.activity.RLock()
+		defer rc.activity.RUnlock()
+		if rc.closed.Load() || (rc.liveReady != nil && !rc.liveReady.Load()) {
 			return
 		}
 		defer func() { rc.flushLateResponseWarnings(time.Now()) }()
@@ -1107,7 +1278,27 @@ type reverseReadRequest struct {
 	groups   []*pointGroup
 }
 
+func (rc *reverseConnector) beginActivity() error {
+	if !rc.activity.TryRLock() {
+		return errConnectionUpdating
+	}
+	if rc.closed.Load() {
+		rc.activity.RUnlock()
+		return errors.New("modbus reverse connection closed")
+	}
+	if rc.liveReady != nil && !rc.liveReady.Load() {
+		rc.activity.RUnlock()
+		return errConnectionUpdating
+	}
+	return nil
+}
+
 func (rc *reverseConnector) Send(data interface{}) error {
+	if err := rc.beginActivity(); err != nil {
+		return err
+	}
+	defer rc.activity.RUnlock()
+
 	cmd, ok := data.(command)
 	if !ok {
 		return errors.New("invalid command payload")
@@ -1192,6 +1383,11 @@ func (rc *reverseConnector) Decode(raw interface{}) (res []plugin.DeviceData, er
 }
 
 func (rc *reverseConnector) Encode(deviceId string, mode plugin.EncodeMode, values ...plugin.PointData) (interface{}, error) {
+	if err := rc.beginActivity(); err != nil {
+		return nil, err
+	}
+	defer rc.activity.RUnlock()
+
 	if mode == plugin.ReadMode {
 		return rc.encodeRead(deviceId, values)
 	}
@@ -1300,14 +1496,16 @@ func (rc *reverseConnector) Release() error {
 func (rc *reverseConnector) Close() {
 	rc.closeOnce.Do(func() {
 		rc.closed.Store(true)
+		if rc.stopCh != nil {
+			close(rc.stopCh)
+		}
 		if rc.collectTask != nil {
 			rc.collectTask.Disable()
 		}
-		if rc.listener != nil {
-			_ = rc.listener.Close()
-		}
 
 		rc.mutex.Lock()
+		listener := rc.listener
+		acceptDone := rc.acceptDone
 		pendingConns := make([]net.Conn, 0, len(rc.pendingConns))
 		for conn := range rc.pendingConns {
 			pendingConns = append(pendingConns, conn)
@@ -1318,6 +1516,12 @@ func (rc *reverseConnector) Close() {
 		rc.connDevices = make(map[net.Conn]string)
 		rc.mutex.Unlock()
 
+		if listener != nil {
+			_ = listener.Close()
+		}
+		if acceptDone != nil {
+			<-acceptDone
+		}
 		for _, conn := range pendingConns {
 			_ = conn.Close()
 		}
